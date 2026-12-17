@@ -1,4 +1,6 @@
-# FlowDoc · 内网离线 PDF 转 DOCX
+# DocConvert
+
+FlowDoc · 内网离线 PDF 转 DOCX
 
 > 本仓库保存源码、测试、依赖清单和模型配置。模型权重、离线安装包、原始文档、样本校订文件和生成结果保留在本地。下文中的 `output/`、`profiles/` 和 `wheels/` 路径指向本地工作目录，克隆仓库后需单独准备相应文件。模型校验值见 [inference.py](flowdoc/inference.py) 和 [layout.py](flowdoc/layout.py)。
 
