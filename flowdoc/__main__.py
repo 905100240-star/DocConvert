@@ -33,7 +33,16 @@ from .worked_math import recover_worked
 from .write import compile_doc
 
 
-def build(pdf, path, profile=None, cache=None, use_layout=True, specialists=True):
+def build(
+    pdf,
+    path,
+    profile=None,
+    cache=None,
+    use_layout=True,
+    specialists=True,
+    *,
+    unirec=False,
+):
     hints = json.loads(Path(profile).read_text("utf8")) if profile else {}
     sha = digest(path)
     if profile and hints.get("sha256") != sha:
@@ -41,6 +50,16 @@ def build(pdf, path, profile=None, cache=None, use_layout=True, specialists=True
     ocr = LocalOCR(cache)
     detector = Layout() if use_layout and not profile and DEFAULT.is_file() else None
     models = Specialists() if specialists and detector else None
+    extra = None
+    if unirec:
+        if models is None:
+            raise ValueError(
+                "UniRec requires automatic mode, layout and scan specialists"
+            )
+        from .unirec import UniRec
+        from .unirec_math import recover as recover_unirec
+
+        extra = UniRec()
     issues = []
     if use_layout and not profile and detector is None:
         issues.append(dict(code="layout_missing"))
@@ -83,6 +102,8 @@ def build(pdf, path, profile=None, cache=None, use_layout=True, specialists=True
                     supplement(p, spans, layout, models, issues, regions)
                 else:
                     issues.append(dict(code="detector_missing", page=i + 1))
+                if extra is not None:
+                    recover_unirec(p, spans, layout, extra, models, issues)
         ph = {**hints.get("defaults", {}), **hints.get("pages", {}).get(str(i + 1), {})}
         if "review_columns" in ph:
             if not scan:
@@ -94,6 +115,9 @@ def build(pdf, path, profile=None, cache=None, use_layout=True, specialists=True
         if regions is not None:
             page["det6_regions"] = len(regions)
         pages.append(page)
+    if extra is not None:
+        models.calls["unirec/unirec_encoder.onnx"] = extra.calls
+        models.calls["unirec/unirec_decoder.onnx"] = extra.steps
     return dict(
         schema="flowdoc/1",
         specialist_calls=models.calls if models else {},
@@ -113,6 +137,8 @@ def convert(
     use_layout=True,
     fit=False,
     specialists=True,
+    *,
+    unirec=False,
 ):
     path, out = Path(path), Path(out)
     targets = [Path(v).resolve() for v in (path, out, profile, ir_path) if v]
@@ -126,7 +152,7 @@ def convert(
     with fitz.open(path) as pdf, tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         if pdf.needs_pass or not pdf.is_pdf or not len(pdf):
             raise ValueError("Expected a nonempty unlocked PDF")
-        ir = build(pdf, path, profile, cache, use_layout, specialists)
+        ir = build(pdf, path, profile, cache, use_layout, specialists, unirec=unirec)
         align_scans(ir, pdf, measured=fit)
         test = Path(tmp) / out.name
         compile_doc(pdf, ir, test)
@@ -157,6 +183,11 @@ def main():
         action="store_true",
         help="Skip scan and cell specialists for comparison",
     )
+    parser.add_argument(
+        "--unirec",
+        action="store_true",
+        help="Cross-check uncertain scan mathematics with local UniRec ONNX",
+    )
     checks = parser.add_mutually_exclusive_group()
     checks.add_argument(
         "--fit-word",
@@ -178,6 +209,7 @@ def main():
         not args.no_layout,
         "word" if args.fit_word else args.fit,
         not args.baseline,
+        unirec=args.unirec,
     )
     from collections import Counter
 

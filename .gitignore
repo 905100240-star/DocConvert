@@ -8,6 +8,9 @@ output/
 profiles/
 wheels/
 models/**/*.onnx
+models/unirec/unirec_tokenizer_mapping.json
+models/paddle_vl18/
+models/**/*.part
 .env
 .env.*
 *.pdf

@@ -29,6 +29,7 @@ class Window:
         self.events = queue.Queue()
         self.folder = tk.StringVar()
         self.details = tk.BooleanVar(value=False)
+        self.unirec = tk.BooleanVar(value=False)
         self.fit = tk.StringVar(value="none")
         root.title("FlowDoc 7  ·  PDF 转 Word")
         root.geometry("770x555")
@@ -112,10 +113,19 @@ class Window:
             self.checks[1].configure(state="disabled")
         if not has_word():
             self.checks[2].configure(state="disabled")
+        from flowdoc.unirec import FILES, MODEL_DIR
+
+        extra = ttk.Checkbutton(f, text="UniRec 局部公式复识", variable=self.unirec)
+        extra.grid(row=5, column=1, sticky="e")
+        if not all((MODEL_DIR / name).is_file() for name in FILES):
+            extra.configure(state="disabled")
+        else:
+            self.unirec.set(True)
+        self.checks.append(extra)
         self.audit = ttk.Checkbutton(
             f, text="另存校对用 JSON（含原文、坐标和识别结果）", variable=self.details
         )
-        self.audit.grid(row=5, column=0, columnspan=2, sticky="w", pady=6)
+        self.audit.grid(row=5, column=0, columnspan=1, sticky="w", pady=6)
         self.info = ttk.Label(
             f,
             text="支持多选。扫描件、数字和复杂公式请对照原文复核。",
@@ -178,12 +188,13 @@ class Window:
             args=(
                 self.folder.get(),
                 self.details.get(),
+                self.unirec.get(),
                 {"none": False, "lo": True, "word": "word"}[self.fit.get()],
             ),
             daemon=True,
         ).start()
 
-    def worker(self, folder, details, fit):
+    def worker(self, folder, details, unirec, fit):
         for i, path in enumerate(self.files):
             self.events.put((i, "处理中…", ""))
             try:
@@ -195,6 +206,7 @@ class Window:
                     out,
                     ir_path=out.with_suffix(".json") if details else None,
                     fit=fit,
+                    unirec=unirec,
                 )
                 issues = result["issues"]
                 status = "已完成" if not issues else "已生成，建议复核"
@@ -203,6 +215,14 @@ class Window:
                 info = f"{out}\n\n原稿共 {count} 页。"
                 q = result["quality"]
                 info += f" 识别到 {q['source_tables']} 张数据表，写入 {q['math']} 个 Word 公式。"
+                if unirec:
+                    calls = result["specialist_calls"].get(
+                        "unirec/unirec_encoder.onnx", 0
+                    )
+                    accepted = sum(i.get("reason") == "unirec" for i in issues)
+                    info += (
+                        f"\nUniRec 复识 {calls} 次，通过交叉核对并采用 {accepted} 行。"
+                    )
                 if q["equation_systems"]:
                     info += f" 其中有 {q['equation_systems']} 组带大括号的多行公式。"
                 if q["logical_paragraphs"]:
@@ -295,6 +315,7 @@ if __name__ == "__main__":
             Path(sys.argv[2]),
             target,
             ir_path=target.with_suffix(".json") if "--ir" in sys.argv else None,
+            unirec="--unirec" in sys.argv,
             fit="word" if "--fit-word" in sys.argv else "--fit" in sys.argv,
         )
     else:

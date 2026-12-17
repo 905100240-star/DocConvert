@@ -16,6 +16,38 @@ FlowDoc · 内网离线 PDF 转 DOCX
 
 ## 使用条件
 
+### 可选的 UniRec 扩展 · 2026-12-18
+
+[启动带 UniRec 的桌面版](output/v7-unirec/desktop/FlowDoc/FlowDoc.exe) · [完整离线包](output/v7-unirec/desktop/FlowDoc-UniRec-win-x64.zip) · [局部实测和限制](output/v7-unirec/实测.md)
+
+UniRec-0.1B 已单独获准在本机部署。原版 V7 仍保留。扩展版多带 1 个模型和 2 个 ONNX 图。桌面程序检测到三个文件后默认勾选“UniRec 局部公式复识”，可以取消。命令行需显式加入 `--unirec`，只适用于开启版面分析和专用模型的自动模式。无目标行时不加载权重。
+
+程序先经 V7 识别，每页再选最多六行仍为普通文字的带编号算式。用两种裁剪运行 UniRec，核对 PP-OCRv6 的读数、题号、中文连接词、数值和运算符。分式还要逐个检查分数线和上下两个数字。仅将通过检查的部分转为 Word 公式。遇到模型冲突保留原文候选并标记复核。模型推理和结果校验见 [unirec.py](flowdoc/unirec.py) 和 [unirec_math.py](flowdoc/unirec_math.py)。
+
+复现时，将 [Topdu 发布的 ONNX 权重和映射表](https://huggingface.co/topdu/unirec_0_1b_onnx/tree/e8f55f72013d544cbd6c27c576946ac63da247ed) 中的 `unirec_encoder.onnx`、`unirec_decoder.onnx` 和 `unirec_tokenizer_mapping.json` 放入 `models/unirec/`。加载前校验 SHA-256，运行时不会下载。参考 [OpenOCR 推理接口](https://github.com/Topdu/OpenOCR/blob/main/tools/infer_unirec_onnx.py)。开发环境可按以下方式重建扩展版，打包会替换对应版本的桌面目录。
+
+```powershell
+.\.venv\Scripts\python.exe -m flowdoc 'D:\资料\原稿.pdf' 'D:\资料\结果.docx' --unirec --fit-word --ir 'D:\资料\复核.json'
+.\tools\build.ps1 -UniRec
+```
+
+### PaddleOCR-VL-1.8 本机试验
+
+经单独许可试用约 0.9B 的视觉语言识别器，仅用于离线候选识别。主程序和便携包均不依赖它。实测数据和本机样本见 [PaddleOCR-VL-1.8 实测](output/v7-unirec/PaddleOCR-VL-1.8实测.md)。
+
+本机使用 [NeroUCH 的社区 ONNX 导出](https://huggingface.co/NeroUCH/PaddleOCR-VL-1.8-ONNX/tree/67415198d2480fab7a3de669e3be94c419017065/int8)。保留 FP32 视觉编码器和词嵌入，采用 U8U8 动态量化解码器。`tools/paddle_vl_probe.py` 仅从本地加载权重。模型和裁剪图均不入库。推理运行环境以项目原依赖为基础，另从本地 wheel 安装固定版本的分词器。以下命令在仓库根目录执行。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install --no-index --no-deps --find-links wheels --require-hashes -r requirements-vl-win.lock
+.\.venv\Scripts\python.exe -m tools.paddle_vl_probe --task formula .\output\v7-unirec\crops\divide-left.png
+```
+
+`--task` 可设为 `formula`、`ocr` 或 `table`。输入一张或多张局部图，返回识别字符串、结束状态及各阶段的运行时间。`complete` 只表示收到了结束标识。输出需要交叉核验。
+
+已准备好模型时，拷贝 `models/paddle_vl18/` 根下的 `vision_encoder.onnx`、`vision_encoder.onnx.data`、`tokenizer.json` 和完整 `u8/` 子目录即可。若从社区导出重建，先将链接中 `int8` 目录的原始文件放入 `models/paddle_vl18/`。用安装了 `onnx==1.23.2` 的准备环境运行 `python -m tools.prepare_vl_u8`，校验和偏移转换全部离线完成。重建工具仅生成 `u8/`，不覆盖原文件。推理时不需要 onnx 开发库。
+
+### 通用设置
+
 - “分页与扫描对齐”可以选择不回渲、LibreOffice 或本机 Microsoft Word。用 Word 编辑时建议选 Word，其他情况优先用 LibreOffice。选择 Word 时可单独运行，无需安装 LibreOffice。该选项需要本机已配置好的 Word 桌面版及 Windows PowerShell，程序用新的 Word 实例只读打开这次生成的临时 DOCX。跨软件使用可能增页。
 
 - 选用已安装的 LibreOffice 做本地分页检查。程序会查找 PATH、Windows 常用安装位置和本机 `D:\LibreOffice\program\soffice.com`。可以把环境变量 `FLOWDOC_SOFFICE` 设为 soffice.com 的绝对路径。桌面版检测到 LibreOffice 就默认启用，找不到时默认不回渲。压缩包未捆绑 LibreOffice。
@@ -104,7 +136,7 @@ foreach ($id in $cases.Keys) {
 
 ### 模型和部署边界
 
-V7 包含 9 个模型，合计 10 个 ONNX 图。下表列出原有版面与 OCR 模型及新增的 PP-OCRv6 small 检测器。另沿用 [4 个专用模型](output/v2/验收记录.md)，分别用于 PP-OCRv6 文字复识、两类 RT-DETR-L 表格单元格检测及 Pix2Text-MFR 公式识别。各单模型遵守低于 1 亿参数的限制。表格统计 ONNX 初始化器的元素数，与训练参数数目可能有差异。运行时使用 ONNX Runtime CPU，未接入 UniRec、MEP 或云服务。
+V7 基础版包含 9 个模型，合计 10 个 ONNX 图。下表列出原有版面与 OCR 模型及新增的 PP-OCRv6 small 检测器。另沿用 [4 个专用模型](output/v2/验收记录.md)，分别用于 PP-OCRv6 文字复识、两类 RT-DETR-L 表格单元格检测及 Pix2Text-MFR 公式识别。各单模型遵守低于 1 亿参数的限制。表格统计 ONNX 初始化器的元素数，与训练参数数目可能有差异。基础版使用 ONNX Runtime CPU，不启用 UniRec。扩展版也仅使用本机 CPU，两版均不调用 MEP 或云服务。
 
 | 本地模型 | 图内统计元素数 | SHA-256 前 16 位 |
 |---|---:|---|
