@@ -4,6 +4,8 @@ FlowDoc · 内网离线 PDF 转 DOCX
 
 > 本仓库保存源码、测试、依赖清单和模型配置。模型权重、离线安装包、原始文档、样本校订文件和生成结果保留在本地。下文中的 `output/`、`profiles/` 和 `wheels/` 路径指向本地工作目录，克隆仓库后需单独准备相应文件。模型校验值见 [inference.py](flowdoc/inference.py) 和 [layout.py](flowdoc/layout.py)。
 
+**[V8 泛化审计](docs/overfitting-audit.md)**　自动转换仍有特定题型、符号和绝对位置相关的脆弱规则。旧数学册的分数只用于开发回归。V8.1 隔离试验有实测退步，未并入主线。详见[泛化约束与反例](docs/generalization.md)。
+
 **V8 自动模式 · 2026-12-18**　[本机启动](output/v8/desktop/FlowDoc/FlowDoc.exe) · [Windows x64 完整包](output/v8/desktop/FlowDoc-V8-win-x64.zip) · [SHA-256](output/v8/desktop/FlowDoc-V8-win-x64.zip.sha256) · [验收记录](output/v8/验收记录.md) · [整册示例](output/v8/word/algebra30.docx)
 
 本版在扫描件自动转换中接入 UniRec-0.1B 和 PaddleOCR-VL-1.8。两者均为已获准的本机例外。运行时使用 CPU 和 ONNX Runtime，模型与输入文档都留在本机。完整压缩包约 3.89 GB，整包解压后约 4.14 GB。无需安装 Python。保留 `FlowDoc.exe` 与 `_internal` 的相对位置。选好原稿、输出目录后点击“开始转换”。需要按 Word 分页时，在已安装 Word 的电脑上选择“本机 Microsoft Word”。
