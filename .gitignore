@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+tmp/
+output/
+profiles/
+wheels/
+models/**/*.onnx
+.env
+.env.*
+*.pdf
+*.docx
+*.pem
+*.key

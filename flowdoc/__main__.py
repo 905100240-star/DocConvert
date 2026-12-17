@@ -1,0 +1,172 @@
+"""Convert one local PDF. Optional reviewed annotations must match the original SHA-256."""
+
+import argparse
+import json
+import os
+import tempfile
+from pathlib import Path
+
+import pymupdf as fitz
+
+from .answers import recover_answers
+from .coverage import audit_page
+from .inference import Specialists
+from .inline import recover_inline
+from .layout import DEFAULT, Layout
+from .markers import recover_text_markers
+from .math_scan import recover_math
+from .mixed_powers import recover_powers
+from .parse import LocalOCR, digest, extract
+from .plan import plan
+from .quality import fit_pages, inspect_docx
+from .rescan import signed_decimals, text_pass
+from .review import reviewed_scan
+from .scan_alignment import align_scans
+from .scan_math_regions import refine_math
+from .scan_regions import margin_pass
+from .verify_math import verify_expressions
+from .worked_math import recover_worked
+from .write import compile_doc
+
+
+def build(pdf, path, profile=None, cache=None, use_layout=True, specialists=True):
+    hints = json.loads(Path(profile).read_text("utf8")) if profile else {}
+    sha = digest(path)
+    if profile and hints.get("sha256") != sha:
+        raise ValueError("Review belongs to a different PDF")
+    ocr = LocalOCR(cache)
+    detector = Layout() if use_layout and not profile and DEFAULT.is_file() else None
+    models = Specialists() if specialists and detector else None
+    issues = []
+    if use_layout and not profile and detector is None:
+        issues.append(dict(code="layout_missing"))
+    pages = []
+    for i, p in enumerate(pdf):
+        if p.rotation:
+            p.remove_rotation()
+        layout = detector.detect(p) if detector else []
+        spans, images, scan = extract(p, ocr, issues, layout)
+        if models and any(s["source"] == "ocr" for s in spans):
+            text_pass(p, layout, spans, models)
+            if scan:
+                signed_decimals(p, spans, models, issues)
+                margin_pass(p, layout, spans, models, issues)
+                recover_answers(p, layout, spans, models, issues)
+                recover_text_markers(p, spans, layout, models, issues)
+                recover_worked(p, layout, spans, models, issues)
+                recover_math(p, layout, spans, models, issues)
+                recover_inline(p, layout, spans, models, issues)
+                refine_math(p, layout, spans, models, issues)
+                recover_powers(p, spans, models, issues)
+                verify_expressions(p, spans, layout, models, issues)
+                audit_page(p, spans, layout, models, issues)
+        ph = {**hints.get("defaults", {}), **hints.get("pages", {}).get(str(i + 1), {})}
+        if "review_columns" in ph:
+            if not scan:
+                raise ValueError("Region transcription requires a scan")
+            page = reviewed_scan(p, spans, ph)
+        else:
+            page = plan(p, spans, images, scan, ph, issues, layout, models)
+        page["layout"] = layout
+        pages.append(page)
+    return dict(
+        schema="flowdoc/1",
+        specialist_calls=models.calls if models else {},
+        sha256=sha,
+        review=digest(profile) if profile else None,
+        pages=pages,
+        issues=issues,
+    )
+
+
+def convert(
+    path,
+    out,
+    profile=None,
+    cache=None,
+    ir_path=None,
+    use_layout=True,
+    fit=False,
+    specialists=True,
+):
+    path, out = Path(path), Path(out)
+    targets = [Path(v).resolve() for v in (path, out, profile, ir_path) if v]
+    if len(set(targets)) != len(targets) or (
+        ir_path and Path(ir_path).suffix.lower() != ".json"
+    ):
+        raise ValueError("PDF, DOCX, review and IR JSON paths must be distinct")
+    if out.suffix.lower() != ".docx" or path.resolve() == out.resolve():
+        raise ValueError("Choose a separate DOCX output path")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with fitz.open(path) as pdf, tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+        if pdf.needs_pass or not pdf.is_pdf or not len(pdf):
+            raise ValueError("Expected a nonempty unlocked PDF")
+        ir = build(pdf, path, profile, cache, use_layout, specialists)
+        align_scans(ir, pdf, measured=fit)
+        test = Path(tmp) / out.name
+        compile_doc(pdf, ir, test)
+        ir["quality"] = inspect_docx(test, ir)
+        if fit:
+            fit_pages(pdf, ir, test, word=fit == "word")
+        if ir_path:
+            ir_path = Path(ir_path)
+            ir_path.parent.mkdir(exist_ok=True, parents=True)
+            with tempfile.TemporaryDirectory(dir=ir_path.parent) as stage:
+                draft = Path(stage) / ir_path.name
+                draft.write_text(json.dumps(ir, ensure_ascii=False, indent=1), "utf8")
+                os.replace(draft, ir_path)
+        os.replace(test, out)
+    return ir
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pdf", type=Path)
+    parser.add_argument("docx", type=Path)
+    parser.add_argument("--review", type=Path)
+    parser.add_argument("--cache", type=Path)
+    parser.add_argument("--ir", type=Path)
+    parser.add_argument("--no-layout", action="store_true")
+    parser.add_argument(
+        "--baseline",
+        action="store_true",
+        help="Skip scan and cell specialists for comparison",
+    )
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument(
+        "--fit-word",
+        action="store_true",
+        help="Check pagination with the local Microsoft Word desktop application",
+    )
+    checks.add_argument(
+        "--fit",
+        action="store_true",
+        help="Check pagination and refine scan positions using local LibreOffice",
+    )
+    args = parser.parse_args()
+    result = convert(
+        args.pdf,
+        args.docx,
+        args.review,
+        args.cache,
+        args.ir,
+        not args.no_layout,
+        "word" if args.fit_word else args.fit,
+        not args.baseline,
+    )
+    from collections import Counter
+
+    print(
+        json.dumps(
+            dict(
+                pages=len(result["pages"]),
+                quality=result["quality"],
+                issues=Counter(item["code"] for item in result["issues"]),
+            ),
+            ensure_ascii=False,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

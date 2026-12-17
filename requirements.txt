@@ -1,0 +1,7 @@
+PyMuPDF==1.28.2
+python-docx==1.2.0
+lxml==6.1.2
+numpy==2.5.2
+opencv-python==5.0.0.93
+rapidocr-onnxruntime==1.4.4
+onnxruntime==1.29.0
