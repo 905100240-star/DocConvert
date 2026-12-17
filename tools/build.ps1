@@ -1,17 +1,28 @@
-﻿param([switch]$UniRec)
+﻿param([switch]$UniRec, [switch]$PaddleVL)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 $python = Join-Path (Get-Location) '.venv\Scripts\python.exe'
-$release = if ($UniRec) { 'v7-unirec' } else { 'v7' }
+$release = if ($PaddleVL) { 'v8' } elseif ($UniRec) { 'v7-unirec' } else { 'v7' }
 $desktop = Join-Path (Get-Location) "output/$release/desktop"
 $dest = [IO.Path]::GetFullPath((Join-Path $desktop 'FlowDoc'))
 $extraFiles = @()
-if ($UniRec) {
+if ($UniRec -or $PaddleVL) {
     & $python -c "from flowdoc.unirec import check_files; check_files()"
     if ($LASTEXITCODE -ne 0) { throw 'UniRec model check failed' }
     foreach ($name in @('unirec_encoder.onnx','unirec_decoder.onnx','unirec_tokenizer_mapping.json')) {
         $extraFiles += @('--add-data', "$((Get-Location).Path)/models/unirec/${name}:models/unirec")
     }
+}
+if ($PaddleVL) {
+    & $python -c "from tokenizers import Tokenizer; from flowdoc.paddle_vl import verify_files; verify_files()"
+    if ($LASTEXITCODE -ne 0) { throw 'PaddleOCR-VL model check failed' }
+    foreach ($name in @('vision_encoder.onnx','vision_encoder.onnx.data','tokenizer.json')) {
+        $extraFiles += @('--add-data', "$((Get-Location).Path)/models/paddle_vl18/${name}:models/paddle_vl18")
+    }
+    foreach ($name in @('decoder_prefill.onnx','decoder_cached.onnx','decoder_cpu.weights','embedding.onnx')) {
+        $extraFiles += @('--add-data', "$((Get-Location).Path)/models/paddle_vl18/u8/${name}:models/paddle_vl18/u8")
+    }
+    $extraFiles += @('--collect-all', 'tokenizers')
 }
 if ((Get-Process -Name FlowDoc -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq (Join-Path $dest 'FlowDoc.exe') })) {
     throw 'The target application is running. Build into a different directory.'

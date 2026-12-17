@@ -274,9 +274,37 @@ x+y=4,xy=3
 (2)x-3(x-2)≤8|5-[1/2]x>2x"""
 
 
-def equations(path):
-    with ZipFile(path) as z:
-        xml = ET.fromstring(z.read("word/document.xml"))
+# Additional development pages 10 and 14. The two printed labels on p.10
+# problem 2 really are both (1). Keep this separate from the original 235.
+TRUTH["plus"] = """x^{n}=5,y^{n}=3
+(x^{2}y)^{2n}
+(1)(a+1)(a-1)(a^{2}-1)-(a^{2}+1)^{2}
+(1)(a-2b-1)(a+2b-1)
+(1)x-y=7|x+y=9
+(2)x+y=5|3(x+y)-y=12
+(1)2x-18≤8x
+(2)2-3x<4-2x|[2x-1/3]+2≥[3x/2]
+8^{m}=4,8^{n}=5
+8^{3m+2n}
+(1)x^{5}·x^{7}+x^{6}·(-x^{3})^{2}+2x^{14}÷x^{2}
+(2)[(-2x^{2}y)^{3}·y^{2}+x^{2}y·(6x^{2}y^{3})^{2}]÷4x^{6}y^{3}
+(1)x+y=6|x-y=2
+(2)3x-4y=8|x+2y=1
+(1)[x+4/3]-[3x-1/2]>1
+(2)[(t+2)/5]-[(t-1)/4]≥0|2t-6<3t"""
+
+BOOK = {
+    "algebra10": [1, 2, 3, 4, 5, 6, 7, 8, 11, 16],
+    "testset": [17, 18],
+    "unseen6": [21, 22, 24, 27],
+    "blind": [23, 25, 26, 28],
+    "fresh7": [9, 13, 19, 20],
+    "hold7": [12, 15, 29, 30],
+    "plus": [10, 14],
+}
+
+
+def read_equations(xml):
     result = []
     for m in xml.iter(qn("m:oMath")):
         val = read_math(m)
@@ -292,9 +320,17 @@ def equations(path):
     return result
 
 
+def equations(path):
+    with ZipFile(path) as z:
+        return read_equations(ET.fromstring(z.read("word/document.xml")))
+
+
 def score_file(path, case=None):
-    wanted = TRUTH[case or path.stem].splitlines()
-    found = equations(path)
+    return compare_equations(equations(path), case or path.stem)
+
+
+def compare_equations(found, case):
+    wanted = TRUTH[case].splitlines()
     hits = {
         i + j
         for i, _, n in SequenceMatcher(
@@ -311,10 +347,38 @@ def score_file(path, case=None):
     )
 
 
+def score_book(path):
+    """One section per source page in this single-column scanned workbook."""
+    with ZipFile(path) as z:
+        body = ET.fromstring(z.read("word/document.xml")).find(qn("w:body"))
+    pages = [[]]
+    for item in body:
+        pages[-1].extend(read_equations(item))
+        if item.find("./" + qn("w:pPr") + "/" + qn("w:sectPr")) is not None:
+            pages.append([])
+    if len(pages) != 30:
+        raise ValueError(f"Expected 30 page sections, got {len(pages)}")
+    results = {
+        name: compare_equations([v for n in nums for v in pages[n - 1]], name)
+        for name, nums in BOOK.items()
+    }
+    return dict(
+        groups=results,
+        original_235=sum(
+            s["exact_omml"] for name, s in results.items() if name != "plus"
+        ),
+        all_251=sum(s["exact_omml"] for s in results.values()),
+        actual=sum(map(len, pages)),
+    )
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("folders", type=Path, nargs="+")
     for folder in p.parse_args().folders:
+        if folder.is_file():
+            print(json.dumps(score_book(folder), indent=2))
+            continue
         print(
             json.dumps(
                 {

@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import numpy as np
 from PIL import Image
 
-from tools.paddle_vl_probe import LocalVL, patches, positions
+from flowdoc.paddle_vl import LocalVL, patches, positions
 
 
 class VLProbeTests(unittest.TestCase):

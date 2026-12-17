@@ -10,8 +10,8 @@ from pathlib import Path
 
 import numpy as np
 
+from flowdoc.paddle_vl import FILES, ROOT, U8
 from flowdoc.parse import digest
-from tools.paddle_vl_probe import FILES, ROOT, U8
 
 
 def unsigned(block):

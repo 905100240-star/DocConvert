@@ -42,6 +42,7 @@ def build(
     specialists=True,
     *,
     unirec=False,
+    paddle_vl=False,
 ):
     hints = json.loads(Path(profile).read_text("utf8")) if profile else {}
     sha = digest(path)
@@ -51,7 +52,8 @@ def build(
     detector = Layout() if use_layout and not profile and DEFAULT.is_file() else None
     models = Specialists() if specialists and detector else None
     extra = None
-    if unirec:
+    advisor = None
+    if unirec or paddle_vl:
         if models is None:
             raise ValueError(
                 "UniRec requires automatic mode, layout and scan specialists"
@@ -60,6 +62,10 @@ def build(
         from .unirec_math import recover as recover_unirec
 
         extra = UniRec()
+        if paddle_vl:
+            from .vl_math import ScanAdvisor
+
+            advisor = ScanAdvisor()
     issues = []
     if use_layout and not profile and detector is None:
         issues.append(dict(code="layout_missing"))
@@ -104,6 +110,8 @@ def build(
                     issues.append(dict(code="detector_missing", page=i + 1))
                 if extra is not None:
                     recover_unirec(p, spans, layout, extra, models, issues)
+                    if advisor is not None:
+                        advisor.apply(p, spans, layout, models, extra, issues)
         ph = {**hints.get("defaults", {}), **hints.get("pages", {}).get(str(i + 1), {})}
         if "review_columns" in ph:
             if not scan:
@@ -118,7 +126,10 @@ def build(
     if extra is not None:
         models.calls["unirec/unirec_encoder.onnx"] = extra.calls
         models.calls["unirec/unirec_decoder.onnx"] = extra.steps
+    if advisor is not None:
+        models.calls["paddle_vl18/regions"] = len(advisor.logs)
     return dict(
+        **({"paddle_vl": advisor.summary()} if advisor is not None else {}),
         schema="flowdoc/1",
         specialist_calls=models.calls if models else {},
         sha256=sha,
@@ -139,6 +150,7 @@ def convert(
     specialists=True,
     *,
     unirec=False,
+    paddle_vl=False,
 ):
     path, out = Path(path), Path(out)
     targets = [Path(v).resolve() for v in (path, out, profile, ir_path) if v]
@@ -152,7 +164,16 @@ def convert(
     with fitz.open(path) as pdf, tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         if pdf.needs_pass or not pdf.is_pdf or not len(pdf):
             raise ValueError("Expected a nonempty unlocked PDF")
-        ir = build(pdf, path, profile, cache, use_layout, specialists, unirec=unirec)
+        ir = build(
+            pdf,
+            path,
+            profile,
+            cache,
+            use_layout,
+            specialists,
+            unirec=unirec,
+            paddle_vl=paddle_vl,
+        )
         align_scans(ir, pdf, measured=fit)
         test = Path(tmp) / out.name
         compile_doc(pdf, ir, test)
@@ -188,6 +209,11 @@ def main():
         action="store_true",
         help="Cross-check uncertain scan mathematics with local UniRec ONNX",
     )
+    parser.add_argument(
+        "--paddle-vl",
+        action="store_true",
+        help="Use UniRec and local PaddleOCR-VL-1.8 on unresolved scan regions",
+    )
     checks = parser.add_mutually_exclusive_group()
     checks.add_argument(
         "--fit-word",
@@ -210,6 +236,7 @@ def main():
         "word" if args.fit_word else args.fit,
         not args.baseline,
         unirec=args.unirec,
+        paddle_vl=args.paddle_vl,
     )
     from collections import Counter
 
@@ -218,6 +245,17 @@ def main():
             dict(
                 pages=len(result["pages"]),
                 quality=result["quality"],
+                **(
+                    {
+                        "paddle_vl": {
+                            k: v
+                            for k, v in result["paddle_vl"].items()
+                            if k != "regions"
+                        }
+                    }
+                    if "paddle_vl" in result
+                    else {}
+                ),
                 issues=Counter(item["code"] for item in result["issues"]),
             ),
             ensure_ascii=False,

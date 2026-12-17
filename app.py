@@ -30,10 +30,11 @@ class Window:
         self.folder = tk.StringVar()
         self.details = tk.BooleanVar(value=False)
         self.unirec = tk.BooleanVar(value=False)
+        self.paddle_vl = tk.BooleanVar(value=False)
         self.fit = tk.StringVar(value="none")
-        root.title("FlowDoc 7  ·  PDF 转 Word")
-        root.geometry("770x555")
-        root.minsize(665, 480)
+        root.title("FlowDoc 8  ·  PDF 转 Word")
+        root.geometry("795x600")
+        root.minsize(695, 540)
         root.configure(bg="#f4f6f8")
         root.protocol("WM_DELETE_WINDOW", self.close)
         style = ttk.Style()
@@ -122,6 +123,30 @@ class Window:
         else:
             self.unirec.set(True)
         self.checks.append(extra)
+        from flowdoc.paddle_vl import runtime_files
+
+        vl = ttk.Checkbutton(
+            f,
+            text="PaddleOCR-VL-1.8 疑难公式复识（较慢，每页最多 4 处）",
+            variable=self.paddle_vl,
+        )
+        vl.grid(row=6, column=0, columnspan=2, sticky="w")
+        if self.unirec.get() and all(p.is_file() for p in runtime_files()):
+            self.paddle_vl.set(True)
+
+            def set_vl():
+                if self.paddle_vl.get():
+                    self.unirec.set(True)
+
+            def set_unirec():
+                if not self.unirec.get():
+                    self.paddle_vl.set(False)
+
+            extra.configure(command=set_unirec)
+            vl.configure(command=set_vl)
+        else:
+            vl.configure(state="disabled")
+        self.checks.append(vl)
         self.audit = ttk.Checkbutton(
             f, text="另存校对用 JSON（含原文、坐标和识别结果）", variable=self.details
         )
@@ -131,7 +156,7 @@ class Window:
             text="支持多选。扫描件、数字和复杂公式请对照原文复核。",
             foreground="#486375",
         )
-        self.info.grid(row=6, column=0, sticky="w", pady=(12, 0))
+        self.info.grid(row=7, column=0, sticky="w", pady=(12, 0))
         self.run = ttk.Button(
             f,
             text="开始转换",
@@ -139,7 +164,7 @@ class Window:
             command=self.start,
             state="disabled",
         )
-        self.run.grid(row=6, column=1, sticky="e", pady=(12, 0))
+        self.run.grid(row=7, column=1, sticky="e", pady=(12, 0))
         root.after(120, self.poll)
 
     def inspect(self, event):
@@ -189,12 +214,13 @@ class Window:
                 self.folder.get(),
                 self.details.get(),
                 self.unirec.get(),
+                self.paddle_vl.get(),
                 {"none": False, "lo": True, "word": "word"}[self.fit.get()],
             ),
             daemon=True,
         ).start()
 
-    def worker(self, folder, details, unirec, fit):
+    def worker(self, folder, details, unirec, paddle_vl, fit):
         for i, path in enumerate(self.files):
             self.events.put((i, "处理中…", ""))
             try:
@@ -207,6 +233,7 @@ class Window:
                     ir_path=out.with_suffix(".json") if details else None,
                     fit=fit,
                     unirec=unirec,
+                    paddle_vl=paddle_vl,
                 )
                 issues = result["issues"]
                 status = "已完成" if not issues else "已生成，建议复核"
@@ -223,6 +250,11 @@ class Window:
                     info += (
                         f"\nUniRec 复识 {calls} 次，通过交叉核对并采用 {accepted} 行。"
                     )
+                if paddle_vl:
+                    report = result["paddle_vl"]
+                    info += f"\nPaddleOCR-VL 检查 {report['calls']} 处，采纳 {report['accepted']} 处，识别耗时 {report['recognition_s']:.1f} 秒。"
+                    if report["failed"]:
+                        info += "\nPaddleOCR-VL 未能完成识别，已保留原识别结果。请检查模型完整性与可用内存。"
                 if q["equation_systems"]:
                     info += f" 其中有 {q['equation_systems']} 组带大括号的多行公式。"
                 if q["logical_paragraphs"]:
@@ -316,6 +348,7 @@ if __name__ == "__main__":
             target,
             ir_path=target.with_suffix(".json") if "--ir" in sys.argv else None,
             unirec="--unirec" in sys.argv,
+            paddle_vl="--paddle-vl" in sys.argv,
             fit="word" if "--fit-word" in sys.argv else "--fit" in sys.argv,
         )
     else:

@@ -4,15 +4,33 @@ FlowDoc · 内网离线 PDF 转 DOCX
 
 > 本仓库保存源码、测试、依赖清单和模型配置。模型权重、离线安装包、原始文档、样本校订文件和生成结果保留在本地。下文中的 `output/`、`profiles/` 和 `wheels/` 路径指向本地工作目录，克隆仓库后需单独准备相应文件。模型校验值见 [inference.py](flowdoc/inference.py) 和 [layout.py](flowdoc/layout.py)。
 
+**V8 自动模式 · 2026-12-18**　[本机启动](output/v8/desktop/FlowDoc/FlowDoc.exe) · [Windows x64 完整包](output/v8/desktop/FlowDoc-V8-win-x64.zip) · [SHA-256](output/v8/desktop/FlowDoc-V8-win-x64.zip.sha256) · [验收记录](output/v8/验收记录.md) · [整册示例](output/v8/word/algebra30.docx)
+
+本版在扫描件自动转换中接入 UniRec-0.1B 和 PaddleOCR-VL-1.8。两者均为已获准的本机例外。运行时使用 CPU 和 ONNX Runtime，模型与输入文档都留在本机。完整压缩包约 3.89 GB，整包解压后约 4.14 GB。无需安装 Python。保留 `FlowDoc.exe` 与 `_internal` 的相对位置。选好原稿、输出目录后点击“开始转换”。需要按 Word 分页时，在已安装 Word 的电脑上选择“本机 Microsoft Word”。
+
+- 桌面完整版默认开启两项局部识别。低内存机器可以先关闭 PaddleOCR-VL。取消 UniRec 会同时关闭 PaddleOCR-VL。双击转换结果可以查看复识次数、采纳数和待复核页。
+- [复核逻辑](flowdoc/vl_math.py) 在页面规划之前运行。新模型只检查未解决的带编号算式、方程组和少数符号冲突，每页最多四处。除号要核对原图的横线和两点。方程组要核对括号、题号和两路识别的行内容。普通正文、图形和表格继续走已有流程。
+- 命令行默认不加载两个扩展。开启 `--paddle-vl` 会同时启用 UniRec。需要本地版面分析和专用模型，不与校订模式、基线或禁用版面分析同时使用。模型完整性校验在首次使用时执行。可选的 IR 文件含原文和候选内容，按原稿权限保管。
+
+```powershell
+.\.venv\Scripts\python.exe -m flowdoc 'D:\资料\原稿.pdf' 'D:\资料\结果.docx' --paddle-vl --fit-word --ir 'D:\资料\复核.json'
+.\tools\build.ps1 -PaddleVL
+.\.venv\Scripts\python.exe -m tools.algebra_benchmark output/v8/word/algebra30.docx
+```
+
+整册评测读取 Word 公式与节边界，沿用原来的 235 个标注，并单列第 10、14 页的 16 个新增标注。仅用于本项目的 30 页数学样本，不参与转换。单独准备模型和依赖的步骤见下文。
+
+## 历史版本
+
 **V7 自动模式 · 2026-12-17**　扫描件新增 PP-OCRv6 small 检测器，用两种裁剪复核漏行，并结合公式识别和笔画证据核对分式、变量指数及中文夹算式的题干。选择本机 Word 或 LibreOffice 回渲后，程序会尝试让可编辑段落的换行点贴近原稿。[V7 验收记录](output/v7/验收记录.md) 含样本、原图对照和剩余错例。
 
 这版优先保全内容，再恢复可以继续编辑的 Word 对象。运行时只读本地文件，在 CPU 上推理。主流程不接大模型、MEP、云端 OCR 或其他在线服务。
 
-**本机直接运行**　双击 [FlowDoc.exe](output/v7/desktop/FlowDoc/FlowDoc.exe)，选择 PDF，可多选。选好输出位置后点击“开始转换”。默认写入原文件旁，遇到重名自动编号。双击结果行查看位置和建议复核页。
+**V7 基础版本机运行**　双击 [FlowDoc.exe](output/v7/desktop/FlowDoc/FlowDoc.exe)，选择 PDF，可多选。选好输出位置后点击“开始转换”。默认写入原文件旁，遇到重名自动编号。双击结果行查看位置和建议复核页。
 
-**拷贝到内网**　将 [Windows x64 离线包](output/v7/desktop/FlowDoc-win-x64.zip) 整包解压，保留 EXE 与 `_internal` 的相对位置。无需安装 Python 或另外下载模型。另附 [SHA-256](output/v7/desktop/FlowDoc-win-x64.zip.sha256)。压缩包约 627 MB，解压后约 846 MB。若目标机缺少 VC 运行库，需由内网管理员提供 Microsoft Visual C++ 2015–2022 x64 运行库。EXE 未做代码签名。请使用本地磁盘路径，文件按原文密级保管。
+**V7 基础版拷贝到内网**　将 [Windows x64 离线包](output/v7/desktop/FlowDoc-win-x64.zip) 整包解压，保留 EXE 与 `_internal` 的相对位置。无需安装 Python 或另外下载模型。另附 [SHA-256](output/v7/desktop/FlowDoc-win-x64.zip.sha256)。压缩包约 627 MB，解压后约 846 MB。若目标机缺少 VC 运行库，需由内网管理员提供 Microsoft Visual C++ 2015–2022 x64 运行库。EXE 未做代码签名。请使用本地磁盘路径，文件按原文密级保管。
 
-**查看效果**　[Word 版](output/v7/word/) 和 [通用版](output/v7/automatic/) 各有 18 份，含 57 页扫描件和 17 页原生 PDF 转换结果。[结构、位置、公式与回渲结果](output/v7/metrics.json) 可供复核。另保留 [V6](output/v6/验收记录.md)、[V5.1](output/v5/验收记录.md)、[V4 样本](output/v4/automatic/)、[V3 结果](output/v3/验收记录.md)、[V1 自动版](output/automatic/)、[V1 逐份校订样本](output/docx/) 和[原路线设计报告](output/PDF2DOCX-architecture.md)。
+**V7 基础版样例**　[Word 版](output/v7/word/) 和 [通用版](output/v7/automatic/) 各有 18 份，含 57 页扫描件和 17 页原生 PDF 转换结果。[结构、位置、公式与回渲结果](output/v7/metrics.json) 可供复核。另保留 [V6](output/v6/验收记录.md)、[V5.1](output/v5/验收记录.md)、[V4 样本](output/v4/automatic/)、[V3 结果](output/v3/验收记录.md)、[V1 自动版](output/automatic/)、[V1 逐份校订样本](output/docx/) 和[原路线设计报告](output/PDF2DOCX-architecture.md)。
 
 ## 使用条件
 
@@ -31,9 +49,9 @@ UniRec-0.1B 已单独获准在本机部署。原版 V7 仍保留。扩展版多�
 .\tools\build.ps1 -UniRec
 ```
 
-### PaddleOCR-VL-1.8 本机试验
+### V8 的 PaddleOCR-VL-1.8 离线扩展
 
-经单独许可试用约 0.9B 的视觉语言识别器，仅用于离线候选识别。主程序和便携包均不依赖它。实测数据和本机样本见 [PaddleOCR-VL-1.8 实测](output/v7-unirec/PaddleOCR-VL-1.8实测.md)。
+V8 完整包已集成约 0.9B 的本地视觉语言模型，[运行代码](flowdoc/paddle_vl.py) 与独立试验工具共用同一套推理流程。早期单模型试验见 [PaddleOCR-VL-1.8 实测](output/v7-unirec/PaddleOCR-VL-1.8实测.md)。
 
 本机使用 [NeroUCH 的社区 ONNX 导出](https://huggingface.co/NeroUCH/PaddleOCR-VL-1.8-ONNX/tree/67415198d2480fab7a3de669e3be94c419017065/int8)。保留 FP32 视觉编码器和词嵌入，采用 U8U8 动态量化解码器。`tools/paddle_vl_probe.py` 仅从本地加载权重。模型和裁剪图均不入库。推理运行环境以项目原依赖为基础，另从本地 wheel 安装固定版本的分词器。以下命令在仓库根目录执行。
 
@@ -86,7 +104,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe app.py
 ```
 
-当前源码环境另有 PyInstaller 6.22.3。`tools\build.ps1` 用于开发者重建 EXE，重建会替换 `output\v7\desktop\FlowDoc` 目录。打包工具不属于运行时依赖，离线安装锁文件仅用于运行程序。发布包与普通自动转换均不读取 GPT、WPS 或其他参考 DOCX。
+当前源码环境另有 PyInstaller 6.22.3。`tools\build.ps1` 用于开发者重建 EXE，重建会替换对应版本的桌面程序目录。默认输出到 `output/v7`，加 `-UniRec` 输出到 `output/v7-unirec`，加 `-PaddleVL` 输出到 `output/v8`。打包工具不属于运行时依赖，离线安装锁文件仅用于运行程序。发布包与普通自动转换均不读取 GPT、WPS 或其他参考 DOCX。
 
 ### 复现三份校订样本
 
