@@ -2,19 +2,36 @@
 
 import re
 import unicodedata
-from statistics import median
 
-import numpy as np
 import pymupdf as fitz
 from PIL import Image
 
-from .inference import raster
+from .math_context import (
+    DETAIL_PX,
+    GRID_PX,
+    LINE_PX,
+    MARGIN,
+    body_size,
+    divided,
+    expand,
+    ink,
+    line_region,
+    prose,
+    protected,
+    sample,
+)
 from .math_scan import normalize_latex
 from .paddle_vl import LocalVL
 from .parse import overlap, rounded
 from .quality import math_symbols
-from .scan_math_regions import cluster, components, extent
-from .unirec_math import FRACTION, LABEL, split_line, verify_fractions
+from .scan_math_regions import cluster, extent
+from .unirec_math import (
+    FRACTION,
+    LABEL,
+    source_connectors,
+    split_line,
+    verify_fractions,
+)
 from .verify_math import linear
 from .worked_math import number_and_body
 
@@ -22,7 +39,7 @@ OPERATIONS = re.compile(r"[÷×·=+-]")
 PANELS = re.compile(
     r"(?P<label>\(\d{1,2}\))?(?P<brace>\\\{)?\\begin\{(?P<env>cases|array|aligned|matrix)\}"
     r"(?:\{[lcr]\})?(?P<first>[^&]*?)\\\\(?P<second>[^&]*?)\\end\{(?P=env)\}"
-    r"\.?(?P<end>\([一-鿿]{2,16}\)|[;.])?"
+    r"\.?(?P<end>\([^\W\d_]+\)|[;.])?"
 )
 
 
@@ -38,8 +55,17 @@ def clean(text):
 def system_read(text, label):
     """Require one explicit brace and exactly two unambiguous relations."""
     t = clean(text)
-    t = re.sub(r"\\text\{([一-鿿]+)\}", r"\1", t)
-    t = re.sub(r"\\[()[\]]|[$&]", "", t)
+    t = re.sub(r"\\text\{([^\W\d_]+)\}", r"\1", t)
+    # Strip only balanced math wrappers; a stray separator must not
+    # silently join separate columns or splice digits into a new number.
+    for left, right in ((r"\[", r"\]"), (r"\(", r"\)"), ("$", "$")):
+        if left in t or right in t:
+            if not (t.startswith(left) and t.endswith(right)):
+                return
+            t = t[len(left) : -len(right)]
+            break
+    t = re.sub(r"(?<=[=<>≤≥])&|&(?=[=<>≤≥])", "", t)
+    t = re.sub(r"(\\begin\{aligned\}|\\\\)&", r"\1", t)
     m = PANELS.fullmatch(t)
     if (
         not m
@@ -71,44 +97,18 @@ def system_read(text, label):
     return rows, m["end"] or ""
 
 
-def divided(page, box):
-    """Count a short horizontal stroke with centered, separate dots on both sides."""
-    ink = components(page, box + (-1, -1, 1, 1), z=8, dark=True)
-    bars = []
-    for bar in ink:
-        w = bar.width
-        if not 0.28 * box.height < w < 0.82 * box.height or w < 4 * bar.height:
-            continue
-        dx = (bar.x0 + bar.x1) / 2
-        dy = (bar.y0 + bar.y1) / 2
-        points = [
-            (c.y0 + c.y1) / 2 - dy
-            for c in ink
-            if 0.10 * w < c.width < 0.4 * w
-            and 0.10 * w < c.height < 0.4 * w
-            and abs((c.x0 + c.x1) / 2 - dx) < 0.14 * w
-        ]
-        if (
-            sum(0.16 * w < y < 0.51 * w for y in points) == 1
-            and sum(-0.51 * w < y < -0.16 * w for y in points) == 1
-        ):
-            bars.append(rounded(bar))
-    return bars
-
-
 def panels(page, spans, models, blocked):
-    # Re-check only untouched numbered systems with an actual printed brace.
-    if (
-        len(spans) > 180
-        or page.rect.get_area() > 900000
-        or not any(LABEL.match(linear(s["text"])) and not s.get("expr") for s in spans)
+    # A brace can stand alone or be one of several items in a column.
+    # Evidence of an item number and a printed brace is required below.
+    if not any(
+        s["source"] == "ocr" and LABEL.match(linear(s["text"])) and not s.get("expr")
+        for s in spans
     ):
         return
-    em = median([s["size"] for s in spans if s["size"] > 5] or [10])
-    for ink in cluster(components(page, page.rect, 2, dark=True), 1, max(3, em * 0.23)):
-        groups = cluster(ink, 0, max(16, em * 1.75))
-        if not 2 <= len(groups) <= 4:
-            continue
+    em = body_size(spans)
+    strokes = ink(page, page.rect, em, pixels=LINE_PX / 2)
+    for row in cluster(strokes, 1, em / 4):
+        groups = cluster(row, 0, 1.75 * em)
         for g in groups:
             area = extent(g)
             if (
@@ -116,7 +116,7 @@ def panels(page, spans, models, blocked):
                 or not 3 * em < area.width < 32 * em
             ):
                 continue
-            if any(overlap(area, b) > 0.06 for b in blocked):
+            if any(expand(area, em).intersects(fitz.Rect(b)) for b in blocked):
                 continue
             hit = [s for s in spans if overlap(s["box"], area) > 0.12]
             if not hit or any(
@@ -130,9 +130,9 @@ def panels(page, spans, models, blocked):
                 for s in hit
             ):
                 continue
-            context = [s for s in hit if re.search("[一-鿿]{2}", s["text"])]
-            part = number_and_body(page, area, models, context)
-            if not part or len(part["rows"]) < 2 or part["lead"] or part["labels"]:
+            context = [s for s in hit if prose(s["text"])]
+            part = number_and_body(page, area, models, context, unit=em)
+            if not part or len(part["rows"]) != 2 or part["lead"] or part["labels"]:
                 continue
             # Never absorb a detached caption or a diagram label.
             if any(s["text"] != part["trail"] for s in context):
@@ -156,14 +156,8 @@ def panel_proof(part, hit, vl_text, uni):
     ):
         return
     if part["trail"]:
-        # The two region decoders must confirm the complete note, allowing at
-        # most one OCR substitution, e.g. two visually similar Chinese glyphs.
-        old = linear(part["trail"])
-        if (
-            not trail
-            or len(old) != len(trail)
-            or sum(a != b for a, b in zip(old, trail)) > 1
-        ):
+        # The math pass cannot change a prose annotation by edit distance.
+        if linear(part["trail"]) != trail:
             return
     elif trail not in ("", ";", "."):
         return
@@ -179,11 +173,14 @@ def panel_proof(part, hit, vl_text, uni):
         if s.get("confidence", 0) >= 0.97:
             # A pre-existing complete relation must not silently change.
             v = linear(s["text"]).strip("[]*")
-            if re.fullmatch(r"[a-zA-Z0-9()+-]+=[a-zA-Z0-9()+-]+", v) and v not in rows:
+            if (
+                re.fullmatch(r"[a-zA-Z0-9()+-]+[=<>≤≥][a-zA-Z0-9()+-]+", v)
+                and v not in rows
+            ):
                 return
     if rows[0].count("=") != rows[1].count("="):
         return
-    return rows, part["trail"] if linear(part["trail"]) == trail else trail
+    return rows, part["trail"] or trail
 
 
 def line_parts(text):
@@ -212,6 +209,9 @@ def line_proof(page, b, raw, parts, models, uni):
         not LABEL.match(initial) or LABEL.match(initial)[0] != LABEL.match(target)[0]
     ):
         return
+    # All prose is protected, even on a line with stacked fractions.
+    if not source_connectors(raw, parts):
+        return
     structure = annotated
     corroborated = any(
         q >= 0.85
@@ -225,10 +225,13 @@ def line_proof(page, b, raw, parts, models, uni):
     if not bars and not corroborated:
         return
     reads = []
-    for pad, z in ((1.5, 4), (2, 4), (0, 5), (0, 6)):
-        t, q = models.recognize(
-            raster(page, (b + (-pad, -pad, pad, pad)) & page.rect, z)
-        )
+    for margin, pixels in (
+        (MARGIN, LINE_PX),
+        (2 * MARGIN, LINE_PX),
+        (0, GRID_PX),
+        (0, DETAIL_PX),
+    ):
+        t, q = models.recognize(sample(page, b, margin=margin, pixels=pixels))
         if q >= 0.85:
             reads.append((t, q))
     if not reads:
@@ -254,8 +257,6 @@ def line_proof(page, b, raw, parts, models, uni):
             re.search("[²³⁴⁵⁶⁷⁸⁹]", t) for t, q in matching
         ):
             return
-        if re.findall("[一-鿿]+", initial) != re.findall("[一-鿿]+", target):
-            return
         for t, q in reads:
             if q >= 0.96 and OPERATIONS.findall(linear(t)) != OPERATIONS.findall(
                 target
@@ -268,8 +269,8 @@ def line_proof(page, b, raw, parts, models, uni):
     )
 
 
-def region_image(page, box, pad=2):
-    return Image.fromarray(raster(page, (box + (-pad, -pad, pad, pad)) & page.rect, 4))
+def region_image(page, box, em=None):
+    return Image.fromarray(sample(page, box, em=em))
 
 
 def sign_candidate(s):
@@ -327,7 +328,10 @@ def division_candidate(s):
     old = linear(s["expr"])
     raw = linear(prior[0]["text"])
     label = LABEL.match(raw)
-    if not label or raw.count("÷") != 1 or "÷" in old or LABEL.match(old):
+    old_label = LABEL.match(old)
+    if old_label and (not label or old_label[0] != label[0]):
+        return
+    if raw.count("÷") != 1 or "÷" in old or prose(raw):
         return
     votes = [
         v
@@ -345,7 +349,10 @@ def division_candidate(s):
         for t, q in reads
     ):
         return
-    return label[0], new, fitz.Rect(prior[0]["box"])
+    # Missing number and operator conflict need separate evidence.
+    if old_label:
+        return "", new, fitz.Rect(s["box"])
+    return (label[0] if label else ""), new, fitz.Rect(prior[0]["box"])
 
 
 class ScanAdvisor:
@@ -356,7 +363,7 @@ class ScanAdvisor:
         self.failed = False
         self.logs = []
 
-    def read(self, page, box, task, kind, pad=2):
+    def read(self, page, box, task, kind, em=None):
         self.remaining -= 1
         record = dict(
             page=page.number + 1, box=rounded(box), kind=kind, task=task, accepted=False
@@ -365,7 +372,7 @@ class ScanAdvisor:
         try:
             if self.model is None:
                 self.model = LocalVL()
-            result = self.model.read(region_image(page, box, pad), task, limit=124)
+            result = self.model.read(region_image(page, box, em), task, limit=124)
         except Exception as exc:
             self.failed = True
             record.update(reason="vl_unavailable", error=type(exc).__name__)
@@ -386,19 +393,25 @@ class ScanAdvisor:
             if not candidate:
                 continue
             label, body, b = candidate
-            if any(overlap(b, v) > 0.06 for v in blocked) or any(
-                v is not s and overlap(v["box"], b) > 0.1 for v in spans
+            guard = expand(b, b.height, 2 * MARGIN)
+            if any(guard.intersects(fitz.Rect(v)) for v in blocked) or any(
+                v is not s and overlap(v["box"], guard) > 0.1 for v in spans
             ):
                 continue
-            number = fitz.Rect(b.x0, b.y0, s["box"][0] - 2, b.y1)
-            if (
-                not 0.6 * b.height < number.width < 2.5 * b.height
-                or len(divided(page, b)) != 1
-            ):
+            if not line_region(page, b) or len(divided(page, b)) != 1:
                 continue
-            reads = [models.recognize(raster(page, number, z)) for z in (4, 5)]
-            if any(linear(t) != label or q < 0.93 for t, q in reads):
-                continue
+            reads = []
+            if label:
+                # The uncovered strip must itself contain only the number.
+                number = fitz.Rect(b.x0, b.y0, s["box"][0], b.y1)
+                if not 0.6 * b.height < number.width < 2.5 * b.height:
+                    continue
+                reads = [
+                    models.recognize(sample(page, number, margin=0, pixels=px))
+                    for px in (LINE_PX, GRID_PX)
+                ]
+                if any(linear(t) != label or q < 0.93 for t, q in reads):
+                    continue
             text, record = self.read(page, b, "formula", "division")
             if not text:
                 continue
@@ -430,10 +443,18 @@ class ScanAdvisor:
             if any(overlap(b, v) > 0.06 for v in blocked):
                 continue
             label, rows = candidate
-            other = uni.read(np.asarray(region_image(page, b)), limit=132)
-            if other[1] < 0.86 or system_read(other[0], label) != (rows, ""):
+            for pixels in (LINE_PX, GRID_PX):
+                other = uni.read(
+                    sample(page, b, em=s["size"], pixels=pixels), limit=132
+                )
+                parsed = system_read(other[0], label)
+                if parsed and other[1] >= 0.86:
+                    break
+            else:
                 continue
-            text, record = self.read(page, b, "formula", "sign")
+            if parsed != (rows, ""):
+                continue
+            text, record = self.read(page, b, "formula", "sign", s["size"])
             if not text or system_read(text, label) != (rows, ""):
                 continue
             expr = label + "".join(rows)
@@ -455,26 +476,19 @@ class ScanAdvisor:
                 return
             label = part["label"]
             b = part["box"]
-            # Use full region first, falling back to a tighter crop without
-            # the independently checked item number.
-            tight = fitz.Rect(
-                min(extent(q).x0 for q in part["rows"]) - part["size"] * 0.62,
-                b.y0 - 2,
-                b.x1 + 1.5,
-                b.y1 + 2,
-            )
-            for image in [region_image(page, b), region_image(page, tight, 0)]:
-                other = uni.read(np.asarray(image), limit=132)
+            # Choose both views from page geometry only. Keep the same
+            # full bounding box for VL regardless of UniRec's prediction.
+            em = part["size"]
+            # Fix the geometry before decoding. An unreadable region can be
+            # resampled on the encoder's native grid without using its text.
+            views = ((b, LINE_PX), (part["body_box"], GRID_PX), (b, GRID_PX))
+            for rect, pixels in views:
+                other = uni.read(sample(page, rect, em=em, pixels=pixels), limit=132)
                 if other[1] >= 0.86 and system_read(other[0], label):
                     break
             else:
                 continue
-            # Give stacked parentheses a rounded crop. A tight
-            # right edge can cause the decoder to merge adjacent fractions.
-            crop = b
-            if re.search(r"\\frac\s*\{\s*(?:\\left)?\(", other[0]):
-                crop = fitz.Rect(b.irect) + (0.5, 0.5, 1, 0.5)
-            text, record = self.read(page, crop, "formula", "system")
+            text, record = self.read(page, b, "formula", "system", em)
             if not text:
                 continue
             match = panel_proof(part, hit, text, other)
@@ -529,15 +543,7 @@ class ScanAdvisor:
             flagged_line = tuple(s["box"]) in flagged
             if not (flagged_line or "÷" in raw):
                 continue
-            if (
-                not 6 <= b.height <= 36
-                or not 3 * b.height <= b.width <= 540
-                or not re.search("[a-zA-Z]", raw)
-            ):
-                continue
-            if any(overlap(b, v) > 0.06 for v in blocked) or any(
-                v is not s and overlap(v["box"], b) > 0.1 for v in spans
-            ):
+            if not line_region(page, b) or not re.search("[a-zA-Z]", raw):
                 continue
             label = None
             if not LABEL.match(linear(raw)):
@@ -554,13 +560,18 @@ class ScanAdvisor:
                 if len(markers) != 1:
                     continue
                 label = markers[0]
-            mixed = bool(re.search("[一-鿿]{2}", raw))
+            guard = expand(b, b.height, 2 * MARGIN)
+            if any(guard.intersects(fitz.Rect(v)) for v in blocked) or any(
+                v is not s and v is not label and overlap(v["box"], guard) > 0.1
+                for v in spans
+            ):
+                continue
+            mixed = prose(raw)
             text, record = self.read(
                 page,
                 b,
                 "ocr" if mixed else "formula",
                 "mixed" if mixed else "expression",
-                2 if mixed else 1.5,
             )
             if not text:
                 continue
@@ -577,10 +588,8 @@ class ScanAdvisor:
                 continue
             proof = []
             if mixed or "÷" not in flatten(parts):
-                for pad, z in [(2, 4), (1.5, 4)]:
-                    t, q = uni.read(
-                        raster(page, (b + (-pad, -pad, pad, pad)) & page.rect, z)
-                    )
+                for margin in (MARGIN, 2 * MARGIN):
+                    t, q = uni.read(sample(page, b, margin=margin))
                     proof.append((line_parts(t), q))
                     if (
                         proof[-1][0]
@@ -591,6 +600,9 @@ class ScanAdvisor:
             verified = line_proof(page, b, raw, parts, models, proof)
             if not verified:
                 continue
+            parts = source_connectors(raw, parts)
+            if not parts:
+                continue
             initial = [s.copy()]
             if label:
                 initial.insert(0, label)
@@ -599,8 +611,6 @@ class ScanAdvisor:
                 parts[0]["expr"] = prefix + parts[0]["expr"]
                 b |= fitz.Rect(label["box"])
                 spans.remove(label)
-            if raw.strip()[-1:] in (".", "。", ";", "；"):
-                parts.append(dict(text=raw.strip()[-1]))
             s.update(
                 method="inline_algebra",
                 initial=initial,
@@ -616,13 +626,7 @@ class ScanAdvisor:
             return
         self.remaining = 4
         start = len(self.logs)
-        blocked = [
-            v["box"]
-            for v in layout
-            if v["type"]
-            in ("image", "table", "chart", "seal", "header_image", "footer_image")
-            and v["score"] > 0.46
-        ]
+        blocked = protected(layout)
         self.lines(page, spans, models, uni, blocked, issues)
         self.divisions(page, spans, models, blocked)
         self.signs(page, spans, uni, blocked)
@@ -652,8 +656,6 @@ class ScanAdvisor:
                     reason=note["reason"],
                 )
             )
-        if any(item["accepted"] for item in self.logs[start:]):
-            align_partners(spans)
 
     def summary(self):
         return dict(
@@ -666,41 +668,64 @@ class ScanAdvisor:
         )
 
 
-def align_partners(spans):
-    """Recover a shared exercise row so each sibling remains a separate cell."""
+def align_partners(spans, objects=()):
+    """Pair unique, unobstructed neighbors in a *single* planned column."""
 
     def number(s):
+        if (
+            s["source"] != "ocr"
+            or s.get("vertical")
+            or not (s.get("expr") or s.get("parts"))
+        ):
+            return None
         m = LABEL.match(linear(s["text"]))
         return int(m[0][1:-1]) if m else None
 
+    def neighbors(s):
+        n = number(s)
+        if not n:
+            return []
+        b = fitz.Rect(s["box"])
+        hits = []
+        for v in spans:
+            m = number(v)
+            if not m or abs(m - n) != 1:
+                continue
+            c = fitz.Rect(v["box"])
+            left, right = (b, c) if n < m else (c, b)
+            unit = min(s["size"], v["size"])
+            if right.x0 - left.x1 <= unit or abs((b.y0 + b.y1) - (c.y0 + c.y1)) >= unit:
+                continue
+            # Do not consume fragments separated by a note, table or drawing.
+            gap = fitz.Rect(left.x1, min(b.y0, c.y0), right.x0, max(b.y1, c.y1))
+            if any(
+                gap.intersects(fitz.Rect(o["box"]))
+                for o in (*spans, *objects)
+                if o is not s and o is not v
+            ):
+                continue
+            hits.append(v)
+        return hits
+
     for s in spans:
-        if (
-            not any(
-                v.get("model") == "paddle_vl"
-                for v in s.get("math_evidence", [])
-                if isinstance(v, dict)
-            )
-            or "exercise_row" in s
-            or not number(s)
+        if "exercise_row" in s or not any(
+            isinstance(v, dict) and v.get("model") == "paddle_vl"
+            for v in s.get("math_evidence", [])
         ):
             continue
-        b = fitz.Rect(s["box"])
-        peers = [
-            v
-            for v in spans
-            if v is not s
-            and number(v)
-            and (v.get("expr") or v.get("parts"))
-            and abs((v["box"][1] + v["box"][3]) - (b.y0 + b.y1)) < s["size"]
-            and (
-                (number(v) == number(s) + 1 and v["box"][0] > b.x1 + s["size"])
-                or (number(v) == number(s) - 1 and v["box"][2] < b.x0 - s["size"])
-            )
-        ]
+        peers = neighbors(s)
         if len(peers) != 1:
             continue
         partner = peers[0]
-        if "exercise_row" not in partner:
+        if len(neighbors(partner)) != 1:
+            continue
+        if "exercise_row" in partner:
+            if any(
+                o is not partner and o.get("exercise_row") == partner["exercise_row"]
+                for o in spans
+            ):
+                continue
+        else:
             partner["exercise_row"] = 1 + max(
                 (v.get("exercise_row", -1) for v in spans), default=-1
             )

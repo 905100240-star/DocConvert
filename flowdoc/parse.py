@@ -5,12 +5,22 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from bisect import bisect_right
+from collections import defaultdict
 from pathlib import Path
 from statistics import median
 
 import cv2
 import numpy as np
 import pymupdf as fitz
+
+from .table_grid import (
+    MAX_COLUMN_EDGES,
+    disjoint_grid,
+    grid_buckets,
+    internal_columns,
+    split_band,
+)
 
 
 def digest(path):
@@ -394,6 +404,11 @@ def detect_tables(page, spans, exclude, issues):
         content = [s for s in spans if inside(s, t.bbox)]
         if not content or len(content) < t.col_count:
             continue
+        if any({s["id"] for s in content}.intersection(old["ids"]) for old in tables):
+            issues.append(
+                dict(page=page.number + 1, code="overlapping_grid", box=rounded(t.bbox))
+            )
+            continue
         cells = [list(cell) for row in t.rows for cell in row.cells if cell]
         xs = sorted(set(round(r[j], 1) for r in cells for j in (0, 2)))
         ys = sorted(set(round(r[j], 1) for r in cells for j in (1, 3)))
@@ -402,39 +417,90 @@ def detect_tables(page, spans, exclude, issues):
                 dict(page=page.number + 1, code="irregular_grid", box=rounded(t.bbox))
             )
             continue
-        # Some paper tables only have a header rule and an outer frame.
-        # Split a tall band into rows only if multiple columns support the same baselines.
-        refined = []
-        for y0, y1 in zip(ys, ys[1:]):
-            refined.append(y0)
-            g = row_groups([s for s in content if y0 <= sum(s["box"][1::2]) / 2 < y1])
-            if len(g) < 3 or y1 - y0 < 3 * median(s["size"] for s in content):
-                continue
-            baselines = [median(x["y"] for x in row) for row in g]
-            if sum(len(row) >= 2 for row in g) < len(g) * 0.7:
-                continue
-            refined.extend(
-                round((a + b) / 2 - 0.31 * median(s["size"] for s in content), 2)
-                for a, b in zip(baselines, baselines[1:])
+        if len(xs) > MAX_COLUMN_EDGES:
+            issues.append(
+                dict(page=page.number + 1, code="grid_complex", box=rounded(t.bbox))
             )
-        refined.append(ys[-1])
-        if len(refined) > len(ys):
-            cells = [
-                [l, a, r, b]
-                for l, r in zip(xs, xs[1:])
-                for a, b in zip(refined, refined[1:])
-            ]
-            ys = refined
+            continue
+        base = disjoint_grid(cells, xs, ys)
+        if not base:
+            issues.append(
+                dict(page=page.number + 1, code="ambiguous_grid", box=rounded(t.bbox))
+            )
+            continue
+        if set(map(tuple, base)) != {tuple(round(x, 1) for x in c) for c in cells}:
+            issues.append(
+                dict(
+                    page=page.number + 1,
+                    code="grid_overlap_resolved",
+                    box=rounded(t.bbox),
+                )
+            )
+        cells = []
+        extra_y = set()
+        column_lines = {}
+        refined = []
+        # Preserve merged stubs in adjacent bands. A broad grid box alone
+        # never proves a row or column needs splitting.
+        by_top = defaultdict(list)
+        for cell in base:
+            by_top[cell[1]].append(cell)
+        items_by_top = defaultdict(list)
+        for s in content:
+            y = sum(s["box"][1::2]) / 2
+            if not s.get("vertical") and ys[0] <= y < ys[-1]:
+                items_by_top[ys[bisect_right(ys, y) - 1]].append(s)
+        next_x = dict(zip(xs, xs[1:]))
+        for y0, y1 in zip(ys, ys[1:]):
+            band = by_top[y0]
+            eligible = [c for c in band if c[3] == y1 and next_x[c[0]] == c[2]]
+            items = items_by_top[y0]
+            em = median([s["size"] for s in items] or [0])
+            lines = row_groups(items) if em > 0 else []
+            cuts = split_band(eligible, lines, em)
+            if not cuts or cuts[0] <= y0 or cuts[-1] >= y1:
+                cells.extend(band)
+                continue
+            extra_y.update(cuts)
+            for cell in band:
+                if cell not in eligible:
+                    cells.append(cell)
+                    continue
+                x0, _, x1, _ = cell
+                column_lines.setdefault((x0, x1), []).extend(lines)
+                refined.append((x0, x1, y0, y1, cuts))
+        extra_x = set()
+        subcolumns = {}
+        for (x0, x1), lines in column_lines.items():
+            em = median(s["size"] for row in lines for s in row)
+            subcolumns[x0, x1] = internal_columns(lines, x0, x1, em)
+        for x0, x1, y0, y1, cuts in refined:
+            sub = subcolumns[x0, x1]
+            extra_x.update(sub)
+            cells.extend(
+                [x, a, u, b]
+                for a, b in zip([y0] + cuts, cuts + [y1])
+                for x, u in zip([x0] + sub, sub + [x1])
+            )
+        new_x = sorted(set(xs) | extra_x)
+        # Word has a 63-column limit. Different subcolumn widths across
+        # neighboring bands must not manufacture microscopic grid slivers.
+        if (
+            len(new_x) > MAX_COLUMN_EDGES
+            or extra_x
+            and min(np.diff(new_x)) < median(s["size"] for s in content) * 0.25
+        ):
+            cells = base
+            issues.append(
+                dict(page=page.number + 1, code="grid_complex", box=rounded(t.bbox))
+            )
+        else:
+            xs = new_x
+            ys = sorted(set(ys) | extra_y)
+        cells.sort(key=lambda c: (c[1], c[0]))
         data = []
         assigned = set()
-        for x0, y0, x1, y1 in cells:
-            c, e = [min(range(len(xs)), key=lambda i: abs(xs[i] - x)) for x in (x0, x1)]
-            r, f = [min(range(len(ys)), key=lambda i: abs(ys[i] - y)) for y in (y0, y1)]
-            bucket = [
-                s
-                for s in content
-                if inside(s, (x0, y0, x1, y1)) and s["id"] not in assigned
-            ]
+        for r, c, f, e, bucket in grid_buckets(cells, xs, ys, content):
             assigned.update(s["id"] for s in bucket)
             data.append(
                 dict(

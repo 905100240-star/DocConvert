@@ -13,7 +13,7 @@ from .parse import inside, overlap, rounded
 from .quality import math_symbols
 
 
-def components(page, region, z=6, *, dark=False):
+def components(page, region, z=6, *, dark=False, unit=None):
     """Page-space components, aligned to the integer origin of MuPDF's raster."""
     r = fitz.Rect(region) & page.rect
     if r.is_empty or r.get_area() * z * z > 4_000_000:
@@ -22,6 +22,9 @@ def components(page, region, z=6, *, dark=False):
     gray = im.min(axis=2) if dark else cv2.cvtColor(im, cv2.COLOR_RGB2GRAY)
     _, _, stats, _ = cv2.connectedComponentsWithStats(np.uint8(gray < 165))
     x0, y0 = int(r.x0 * z), int(r.y0 * z)
+    # Optional local glyph units keep noise rejection invariant to PDF zoom.
+    side = z * unit / 16 if unit else z * 0.65
+    area = max(1, side) if unit else z
     return [
         fitz.Rect(
             (x0 + int(x)) / z,
@@ -30,7 +33,7 @@ def components(page, region, z=6, *, dark=False):
             (y0 + int(y + h)) / z,
         )
         for x, y, w, h, a in stats[1:]
-        if a >= z and max(w, h) >= z * 0.65
+        if a >= area and max(w, h) >= side
     ]
 
 
@@ -52,9 +55,9 @@ def cluster(boxes, axis, gap):
     return groups
 
 
-def candidate(models, page, box, pattern, evidence="", *, zoom=5):
+def candidate(models, page, box, pattern, evidence="", *, zoom=5, observed_fractions=0):
     im = raster(page, box, zoom)
-    result = infer_expr(models, im, evidence)
+    result = infer_expr(models, im, evidence, observed_fractions=observed_fractions)
     if (
         result
         and result["votes"] >= 2
@@ -116,7 +119,23 @@ def separate_frame(page, d, spans, models, issues, em):
         ev = "".join(s["text"] for s in hit)
         if len(re.findall(r"\d", ev)) < 3:
             continue
-        result = candidate(models, page, rect, r"[0-9×÷=+\-.,()\[\]/%:]+", ev)
+        # A numerator or denominator detected out of sequence must not
+        # participate in the same baseline veto as a genuine one-line reading.
+        observed = stacks(row, rect) if len(hit) > 1 else []
+        separated = observed and any(
+            overlap(s["box"], stack) > 0.5
+            and fitz.Rect(s["box"]).height < 0.7 * stack.height
+            for s in hit
+            for stack in observed
+        )
+        result = candidate(
+            models,
+            page,
+            rect,
+            r"[0-9×÷=+\-.,()\[\]/%:]+",
+            ev,
+            observed_fractions=len(observed) if separated else 0,
+        )
         if not result or not re.search("[=÷×+]", result["expr"]):
             continue
         digits = re.sub(r"\D", "", result["expr"])
@@ -171,7 +190,7 @@ def split_illustration(page, d, spans, models, issues, em):
     add_expression(page, spans, rest, hit, result, em, "math_beside_figure", issues)
 
 
-def stacks(parts, r):
+def stacks(parts, r, *, tolerance=0.15):
     """Find the entire numerator/bar/denominator triplet including very thin bars."""
     result = []
     for b in parts:
@@ -189,8 +208,8 @@ def stacks(parts, r):
             and 0.18 * r.height < v.height < 0.5 * r.height
             and v.width < b.width * 1.1
         ]
-        above = [v for v in g if v.y1 <= b.y0 + 0.15]
-        below = [v for v in g if v.y0 >= b.y1 - 0.15]
+        above = [v for v in g if v.y1 <= b.y0 + tolerance]
+        below = [v for v in g if v.y0 >= b.y1 - tolerance]
         if 1 <= len(above) <= 3 and 1 <= len(below) <= 3:
             result.append(extent(above + [b] + below))
     return sorted(result, key=lambda x: x.x0)
@@ -204,21 +223,24 @@ def loose_fraction(page, d, spans, models, issues, em):
         return
     if any(s.get("expr") and overlap(s["box"], r) > 0.2 for s in spans):
         return
-    area = (r + (-0.9, 0, 1.6, 0.15)) & page.rect
-    parts = components(page, area)
-    bars = stacks(parts, r)
+    margin = em / 8
+    area = (r + (-margin, 0, margin, 0)) & page.rect
+    zoom = 96 / em
+    parts = components(page, area, zoom, unit=em)
+    bars = stacks(parts, r, tolerance=1 / zoom)
     if not 1 <= len(bars) <= 2:
         return
     rect = extent(bars)
     hit = [
         s
         for s in spans
-        if inside(s, rect + (-0.45, -0.45, 0.45, 0.45)) or overlap(s["box"], rect) > 0.4
+        if inside(s, rect + (-margin / 2, -margin / 2, margin / 2, margin / 2))
+        or overlap(s["box"], rect) > 0.4
     ]
     if any(
         s.get("expr")
         or s["source"] != "ocr"
-        or not re.fullmatch(r"[0-9.：:°*。]+", s["text"])
+        or not re.fullmatch(r"[0-9.：:°*。，,;；]+", s["text"])
         for s in hit
     ):
         return
@@ -251,7 +273,13 @@ def loose_fraction(page, d, spans, models, issues, em):
         for n in re.findall(r"\d+", s["text"])
     ):
         return
+    # A small neighboring stroke might be punctuation, a unit, a degree
+    # symbol or dirt. Geometry cannot tell which character was printed.
+    # Require a unique matching source suffix and retain its exact glyph.
     suffix = ""
+    marks = [m[0] for s in hit if (m := re.search(r"[^0-9]+$", s["text"]))]
+    if marks and len(bars) != 1:
+        return
     if len(bars) == 1:
         extra = [
             b
@@ -261,10 +289,12 @@ def loose_fraction(page, d, spans, models, issues, em):
             and b.y0 > r.y0 + r.height * 0.5
             and b.y1 < r.y1
             and b.height < em * 0.38
-            and b.x1 < area.x1 - 0.1
+            and b.x1 < area.x1 - 1 / zoom
         ]
-        if len(extra) == 1 and any(s["text"].endswith(("°", "。", "*")) for s in hit):
-            suffix = "。" if extra[0].width >= em * 0.24 else "，"
+        if marks or extra:
+            if len(extra) != 1 or len(marks) != 1 or len(marks[0]) != 1:
+                return
+            suffix = marks[0]
             rect |= extra[0]
     item = add_expression(
         page, spans, rect, hit, result, em, "fraction_recovered", issues

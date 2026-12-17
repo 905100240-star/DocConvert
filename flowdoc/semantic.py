@@ -5,12 +5,12 @@ from statistics import median
 
 from .parse import union
 
+# Numeric, enclosed and single-letter list markers are script-independent.
+# A bare digit or a decimal literal is not evidence of a new list item.
 LABEL = re.compile(
-    r"^(?:\d{1,3}[、.．](?!\d)|[（(]\d{1,2}[）)]|[A-H][、.．:：]|[①-⑳]|[一二三四五六七八九十]+[、.．]|第[一二三四五六七八九十百\d]+条)"
+    r"^(?:\d+[、.．)](?!\d)|[（(［\[]\s*(?:\d+|[^\W\d_]|[一二三四五六七八九十百]+)\s*[）)］\]]|[^\W\d_][、.．:：](?!\d)|[①-⑳]|[一二三四五六七八九十百]+[、.．])"
 )
-BOUNDARY = re.compile(
-    r"^(?:[A-H][.．、：:]|[①-⑳]|[（(]第|[（(][一二三四五六七八九十]+[）)]|图\d|表\d|答[:：])"
-)
+BOUNDARY = re.compile(r"^\S{1,8}[:：](?!\d)")
 
 
 def content(b):
@@ -168,7 +168,7 @@ def labels_after_figure(cell, lookup, em):
     if any(
         abs(a["box"][0] - b["box"][0]) > em * 0.66
         or not 0.54 * em < b["box"][1] - a["box"][1] < 1.55 * em
-        or not re.search("[一-鿿]", a["text"])
+        or not any(ch.isalpha() for ch in a["text"])
         or not re.search(r"\d", b["text"])
         for a, b in cols
     ):

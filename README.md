@@ -4,6 +4,10 @@ FlowDoc · 内网离线 PDF 转 DOCX
 
 > 本仓库保存源码、测试、依赖清单和模型配置。模型权重、离线安装包、原始文档、样本校订文件和生成结果保留在本地。下文中的 `output/`、`profiles/` 和 `wheels/` 路径指向本地工作目录，克隆仓库后需单独准备相应文件。模型校验值见 [inference.py](flowdoc/inference.py) 和 [layout.py](flowdoc/layout.py)。
 
+**V8.2 自动模式候选版 · 2026-12-18**　[本机启动](output/v8.2/desktop/FlowDoc/FlowDoc.exe) · [内网离线包](output/v8.2/desktop/FlowDoc-8.2-offline-win-x64.zip) · [SHA-256](output/v8.2/desktop/FlowDoc-8.2-offline-win-x64.zip.sha256) · [四份转换结果](output/v8.2/converted/) · [变更、实测和局限](docs/v82.md)
+
+当前源码的目标顺序为**内容完整性 > 排版还原度 > 可编辑性**。新版保留初识证据，限制符号改写，改进分栏、表格、图文对齐和有序回读。32 份切片均通过写回校验，直接输出的分页一致数从 29 份增至 30 份。旧数学册的原生公式精确匹配由 243/251 降至 200/251，数学密集扫描件仍需核对。V8 保留用于对照。内网非商用部署请整包解压，双击 `FlowDoc.exe`。有本机 Word 时建议启用回渲调页。
+
 **[V8 泛化审计](docs/overfitting-audit.md)**　自动转换仍有特定题型、符号和绝对位置相关的脆弱规则。旧数学册的分数只用于开发回归。V8.1 隔离试验有实测退步，未并入主线。详见[泛化约束与反例](docs/generalization.md)。
 
 **V8 自动模式 · 2026-12-18**　[本机启动](output/v8/desktop/FlowDoc/FlowDoc.exe) · [Windows x64 完整包](output/v8/desktop/FlowDoc-V8-win-x64.zip) · [SHA-256](output/v8/desktop/FlowDoc-V8-win-x64.zip.sha256) · [验收记录](output/v8/验收记录.md) · [整册示例](output/v8/word/algebra30.docx)
@@ -106,7 +110,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe app.py
 ```
 
-当前源码环境另有 PyInstaller 6.22.3。`tools\build.ps1` 用于开发者重建 EXE，重建会替换对应版本的桌面程序目录。默认输出到 `output/v7`，加 `-UniRec` 输出到 `output/v7-unirec`，加 `-PaddleVL` 输出到 `output/v8`。打包工具不属于运行时依赖，离线安装锁文件仅用于运行程序。发布包与普通自动转换均不读取 GPT、WPS 或其他参考 DOCX。
+当前源码环境另有 PyInstaller 6.22.3。`tools\build.ps1` 用于开发者重建 EXE，重建会替换对应版本的桌面程序目录。默认输出到 `output/v8.2-core`，加 `-UniRec` 输出到 `output/v8.2-unirec`，加 `-PaddleVL` 输出到 `output/v8.2`。打包工具不属于运行时依赖，离线安装锁文件仅用于运行程序。发布包与普通自动转换均不读取 GPT、WPS 或其他参考 DOCX。
 
 ### 复现三份校订样本
 

@@ -7,10 +7,12 @@ import cv2
 import numpy as np
 import pymupdf as fitz
 
+from .evidence import preserves_values
 from .inference import raster
 from .math_scan import infer_expr
 from .parse import inside, linestring, overlap, rounded, row_groups
 from .regions import grid_lines
+from .table_grid import MAX_COLUMN_EDGES
 
 
 def boundaries(values, eps):
@@ -31,7 +33,7 @@ def topology(rects):
         edges = boundaries([b[k] for b in rects for k in (i, i + 2)], eps)
         if (
             len(edges) < 3
-            or len(edges) > (65 if i == 0 else 201)
+            or len(edges) > (MAX_COLUMN_EDGES if i == 0 else 201)
             or min(np.diff(edges)) < 3
         ):
             return
@@ -117,12 +119,13 @@ def reread_cell(page, models, box, items):
     if dash:
         return dict(text="-", confidence=0.95, method="dash") if not items else None
     if dots and not re.search(r"\w", before):
-        return dict(text="……", confidence=1.0, method="dots")
-    if bars and 0.18 < w / h < 1.5 and not re.search(r"[一-鿿]", before):
+        # Points may be rules, ellipses or scanned noise; never invent punctuation.
+        return None
+    if bars and 0.18 < w / h < 1.5 and (not before or before.isdecimal()):
         m = infer_expr(models, im, before)
         if m and re.fullmatch(r"\[\d{1,4}/\d{1,4}\]", m["expr"]) and m["votes"] >= 2:
             digits = re.sub(r"\D", "", m["expr"])
-            if not before or all(num in digits for num in re.findall(r"\d+", before)):
+            if not before or before == digits:
                 return dict(text=digits, method="mfr", **m)
     if len(items) > 1 or (
         items and items[0]["confidence"] > 0.995 and before.isdigit()
@@ -165,7 +168,7 @@ def reread_cell(page, models, box, items):
         return dict(text=text, confidence=score, method="rec6")
     if (
         len(text) >= len(before)
-        and re.findall(r"\d+", before) == re.findall(r"\d+", text)
+        and preserves_values(before, text)
         and score > items[0]["confidence"] + 0.01
         and len(text) <= len(before) + 2
     ):
@@ -238,6 +241,10 @@ def model_tables(page, layout, spans, tabs, figs, models, issues):
             box = [xs[j], ys[i], xs[stop], ys[end]]
             g = [s for s in items if inside(s, box)]
             buckets.append((box, g))
+        owners = [s["id"] for _, bucket in buckets for s in bucket]
+        if len(owners) != len(items) or len(set(owners)) != len(items):
+            issues.append(dict(code="cell_ownership", box=region, page=page.number + 1))
+            continue
         if any(overlap(s["box"], box) < 0.55 for box, g in buckets for s in g):
             continue
         cells = []

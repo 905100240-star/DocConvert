@@ -1,7 +1,6 @@
 """Local evidence checks for small signs, detached exponents and inline equations."""
 
 import re
-import unicodedata
 from collections import Counter
 
 import cv2
@@ -9,62 +8,39 @@ import numpy as np
 import pymupdf as fitz
 
 from .inference import raster
+from .math_context import DETAIL_PX, GRID_PX, INK_PIXELS, expand, linear, sample
 from .math_scan import normalize_latex
 from .parse import overlap, union
 from .quality import math_symbols
 from .scan_math_regions import components, extent
 
 
-def linear(t):
-    t = unicodedata.normalize("NFKC", t)
-    return "".join(t.split()).translate(str.maketrans("−—﹣", "---")).rstrip(".;。；")
-
-
 def expressions(t):
-    """Split only unambiguous algebra in prose. Do not infer any missing digits."""
-    text = "".join(t.split())
-    m = re.fullmatch(
-        r"([（(]\d{1,2}[)）][一-鿿]{1,6}[：:]?)([a-zA-Z0-9.,，=+−\-×÷()（）]{6,48})([,，][一-鿿].{0,30})",
-        text,
+    """Compatibility view for a single formula embedded in prose."""
+    parts = prose_tokens(t)
+    if not parts or sum("expr" in p for p in parts) != 1:
+        return
+    pos = next(i for i, p in enumerate(parts) if "expr" in p)
+    return (
+        "".join(p["text"] for p in parts[:pos]),
+        parts[pos]["expr"],
+        "".join(p["text"] for p in parts[pos + 1 :]),
     )
-    if m:
-        pre, raw, end = m.groups()
-        val = linear(raw)
-        sides = val.split(",")
-        if 2 <= len(sides) <= 4 and all(
-            re.fullmatch(r"[a-zA-Z0-9()+\-×÷]{1,16}=-?\d+(?:\.\d+)?", v)
-            and re.search(r"[a-zA-Z]", v)
-            and v.count("(") == v.count(")")
-            for v in sides
-        ):
-            return pre, val, end
-    m = re.fullmatch(
-        r"([（(]\d{1,2}[)）][()（）a-zA-Z0-9²³⁴⁵⁶⁷⁸⁹+−—\-×÷·]{3,35})([一-鿿]{1,6}[。.；;:：?？]?)",
-        text,
-    )
-    if m and re.search("[²³⁴⁵⁶⁷⁸⁹]", m[1]) and re.search("[a-zA-Z]", m[1]):
-        expr = re.sub(
-            r"([a-zA-Z)）])([²³⁴⁵⁶⁷⁸⁹])",
-            lambda x: x[1] + "^{" + linear(x[2]) + "}",
-            m[1],
-        )
-        if not re.search("[²³⁴⁵⁶⁷⁸⁹]", expr) and linear(expr).count("(") == linear(
-            expr
-        ).count(")"):
-            return "", linear(expr), m[2]
-    return None
 
 
 def prose_tokens(text):
     """Keep each prose connector and split out only complete algebraic clauses."""
-    text = "".join(text.split())
-    match = re.match(
-        r"^[（(]\d{1,2}[)）](?:已知|若|设|求|计算|化简|当|试求)[：:]?", text
-    )
-    if not match or len(text) > 124:
+    # Preserve the original connectors (including spaces) and never infer
+    # a formula from an introductory word. Only self-contained clauses with
+    # raised glyphs or multiple mathematical assignments can qualify.
+    label = re.match(r"^\s*[（(]\d{1,2}[)）]", text)
+    if not label:
         return
-    parts = [dict(text=match[0])]
-    for raw in re.split(r"([,，]?[一-鿿]+[,:：，]?)", text[match.end() :]):
+    parts = [dict(text=label[0])]
+    chunk = re.compile(r"[a-zA-Z0-9()（）²³⁴⁵⁶⁷⁸⁹=+−\-×÷·.,，]+")
+    end = label.end()
+    for m in chunk.finditer(text, end):
+        raw = m[0].rstrip(".,，")
         if not raw:
             continue
         # Reject units, identifiers, damaged superscripts and incomplete clauses.
@@ -103,21 +79,48 @@ def prose_tokens(text):
             depth += (ch == "(") - (ch == ")")
             if depth < 0:
                 break
-        if valid and depth == 0:
-            parts.append(dict(text=math_symbols(val), expr=val))
-        elif "expr" in parts[-1]:
-            parts.append(dict(text=raw))
-        else:
-            parts[-1]["text"] += raw
-    if any("expr" in p for p in parts):
-        return parts
+        # Keep a standalone measurement, key=value or a word unchanged.
+        if not valid or depth or ("^" not in val and len(sides) < 2):
+            continue
+        if len(sides) == 1 and not re.search(r"[+×÷·=-]", plain):
+            continue
+        separator = text[end : m.start()]
+        if separator:
+            if "expr" in parts[-1]:
+                parts.append(dict(text=separator))
+            else:
+                parts[-1]["text"] += separator
+        parts.append(dict(text=math_symbols(val), expr=val))
+        end = m.start() + len(raw)
+    if end < len(text):
+        parts.append(dict(text=text[end:]))
+    if not any("expr" in p for p in parts):
+        return
+    # A partial success must not mark a damaged neighbouring formula as
+    # resolved and prevent the independent image pass from seeing it.
+    if any("expr" not in p and re.search(r"[=×÷·²³⁴⁵⁶⁷⁸⁹]", p["text"]) for p in parts):
+        return
+    if parts[0]["text"] == label[0] and "expr" in parts[1]:
+        prefix = parts.pop(0)["text"]
+        parts[0]["text"] = prefix + parts[0]["text"]
+        parts[0]["expr"] = linear(prefix) + parts[0]["expr"]
+    return parts
 
 
 def contrast_read(page, box, models, *, signed_powers=False):
     """Re-read selected crops in two views. Retain the full candidate trace."""
     readings = []
-    for scale, border, dark in ((4, 0.09, True), (5, 0.21, True), (4, 0.09, False)):
-        rgb = raster(page, box, scale)
+    region = fitz.Rect(box) & page.rect
+    if region.is_empty:
+        return []
+    # Optical formula crops use the physical-resolution presets (288 and
+    # 360 dpi), bounded by per-crop sample density and allocation limits.
+    budget = (INK_PIXELS / region.get_area()) ** 0.5
+    for dpi, border, dark in ((288, 0.09, True), (360, 0.21, True), (288, 0.09, False)):
+        scale = min(dpi / 72, budget, DETAIL_PX / region.height)
+        if scale * region.height < 8:
+            return []
+        rgb = raster(page, region, scale)
         if dark:
             rgb = np.repeat(rgb.min(axis=2)[:, :, None], 3, axis=2)
         pad = max(2, int(rgb.shape[0] * border))
@@ -218,20 +221,28 @@ def detached_exponents(page, spans, protected, models, issues):
             if len(options) != 1:
                 continue
             group += options
-        elif not re.fullmatch(r"\(\d{1,2}\)\d{2,5}[a-zA-Z][+-]\d{1,3}[a-zA-Z]?", label):
-            continue
+        else:
+            body = label[label.index(")") + 1 :]
+            if not (
+                re.fullmatch(r"[a-zA-Z0-9+×÷·-]+", body)
+                and re.search(r"\d[a-zA-Z]", body)
+                and re.search("[+-]", body)
+            ):
+                continue
         box = union(group)
         r = fitz.Rect(box)
         if (
-            r.height < 5
-            or r.height > 36
-            or r.width > 250
+            r.is_empty
+            or not page.rect.contains(r)
+            or not 1 < r.width / r.height <= 100
             or any(overlap(box, b) > 0.45 for b in protected)
             or any(t not in group and overlap(t["box"], box) > 0.1 for t in spans)
         ):
             continue
         budget -= 1
-        ink = extent(components(page, r + (-1, -3, 2, 1)))
+        ink = extent(
+            components(page, expand(r, r.height), DETAIL_PX / r.height, unit=r.height)
+        )
         if ink.is_empty:
             continue
         readings = contrast_read(page, ink, models, signed_powers=True)
@@ -248,7 +259,10 @@ def detached_exponents(page, spans, protected, models, issues):
             len(group) > 1 and not val.startswith(label)
         ):
             continue
-        rec = [models.recognize(raster(page, ink, z)) for z in (4, 6)]
+        rec = [
+            models.recognize(sample(page, ink, pixels=px, margin=0))
+            for px in (GRID_PX, DETAIL_PX)
+        ]
         if not any(q >= 0.90 and linear(t) == target for t, q in rec):
             continue
         original = [t.copy() for t in group]
@@ -301,12 +315,7 @@ def verify_expressions(page, spans, layout, models, issues):
         ):
             continue
         r = fitz.Rect(s["box"])
-        if (
-            r.width < 10
-            or r.height < 3
-            or r.get_area() > 30000
-            or not page.rect.contains(r)
-        ):
+        if r.is_empty or not page.rect.contains(r):
             continue
         text = s["text"]
         expr = s.get("expr")
@@ -316,20 +325,10 @@ def verify_expressions(page, spans, layout, models, issues):
             and s["confidence"] >= 0.87
         ):
             spans_out = prose_tokens(text)
-            simple = (
-                expressions(text) if not spans_out and s["confidence"] >= 0.88 else None
-            )
-            if simple:
-                prefix, val, suffix = simple
-                spans_out = [
-                    v
-                    for v in (
-                        dict(text=prefix),
-                        dict(text=math_symbols(val), expr=val),
-                        dict(text=suffix),
-                    )
-                    if v["text"]
-                ]
+            # A standalone expression lacks surrounding prose as independent
+            # segmentation evidence. Leave uncertain lines to the image passes.
+            if spans_out and len(spans_out) == 1 and s["confidence"] < 0.95:
+                spans_out = None
             if spans_out:
                 initial = [s.copy()]
                 if any(re.search(r"\d[*＊°\"]", v["text"]) for v in spans_out):
@@ -368,7 +367,10 @@ def verify_expressions(page, spans, layout, models, issues):
         readings = contrast_read(page, r, models)
         if not readings or all(v["expr"] == expr for v in readings):
             continue
-        rec = [models.recognize(raster(page, r, z)) for z in (4, 6)]
+        rec = [
+            models.recognize(sample(page, r, pixels=px, margin=0))
+            for px in (GRID_PX, DETAIL_PX)
+        ]
         selected = corroborated(s, readings, rec)
         s["verification"] = dict(candidates=readings, ocr=rec, selected=selected)
         if not selected:

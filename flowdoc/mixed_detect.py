@@ -1,11 +1,13 @@
 """Find mathematical runs inside Chinese prose using OCR locations and ink."""
 
 import re
+import unicodedata
 from collections import Counter
 
 import pymupdf as fitz
 
 from .inference import raster
+from .math_context import line_region
 from .parse import overlap, rounded, union
 from .quality import math_symbols
 from .scan_math_regions import components, extent, stacks
@@ -34,7 +36,7 @@ def region(group, peaks, start, end, r):
     if len(cut) < 2:
         return
     box = extent(cut)
-    if box.width >= 6 and 3.5 < box.height < 33:
+    if box.width >= r.height * 0.5 and 0.25 * r.height < box.height <= 1.5 * r.height:
         return box, cut
 
 
@@ -64,24 +66,23 @@ def corroborate(val, raw, alt, has_stack):
     )
     if plain == linear(collapsed):
         return True
-    if re.fullmatch(r"\d+\^\{[a-z]\}·\d+\^\{[a-z]\}", val):
-        masked = re.sub(r"\^\{[a-z]\}", "*", val)
-        return masked == re.sub('[*＊"“”]', "*", a) and b in (plain[:-1], plain)
     return False
 
 
 def decode(page, models, rect, ink, raw, alt):
     readings = contrast_read(page, rect, models, signed_powers=True)
     votes = Counter(t["expr"] for t in readings if t["score"] >= 0.91)
-    # Two text recognizers can preserve the division dots that one
-    # rendering of the formula lost. Keep every other token fixed.
-    if "÷" in raw and "÷" in alt:
-        for val in list(votes):
-            if "÷" in val and math_symbols(val) == linear(alt):
-                votes[val] += votes.get(val.replace("÷", "+"), 0)
+    # Do not transfer a vote across different operators. An independently
+    # decoded structure and both complete OCR strings may support a singleton.
     for val, count in votes.most_common():
         if count < 2:
-            continue
+            if (
+                len(votes) != 1
+                or math_symbols(val) != linear(raw)
+                or linear(raw) != linear(alt)
+                or max(t["score"] for t in readings if t["expr"] == val) < 0.96
+            ):
+                continue
         if not corroborate(val, raw, alt, bool(stacks(ink, rect))):
             continue
         # Reject unrelated changes even if the layout decoder repeats them.
@@ -89,7 +90,7 @@ def decode(page, models, rect, ink, raw, alt):
             old, new = linear(raw), math_symbols(val)
             if re.findall("[=+÷×-]", old) != re.findall("[=+÷×-]", new):
                 continue
-            old_base = linear(re.sub('[²³⁴⁵⁶⁷⁸⁹ªº°㎡ⁿ*＊"“”]', "", raw))
+            old_base = linear(re.sub('[²³⁴⁵⁶⁷⁸⁹ªº°ⁿ*＊"“”]', "", raw))
             if any(n not in new for n in re.findall(r"\d+", old_base)) and old != new:
                 continue
         return val, dict(box=rounded(rect), ctc=alt, reads=readings)
@@ -113,12 +114,14 @@ def recover_mixed(page, spans, layout, models, issues, regions):
             or not re.search("[a-z°]", t)
         ):
             continue
-        if s.get("parts") and not re.search(r'[*＊°"㎡]', t):
+        if any(unicodedata.decomposition(c).startswith("<square>") for c in t):
             continue
-        if not re.search(r"[²³⁴⁵⁶⁷⁸⁹*＊°㎡]|\d[a-z][+-]|=$", t):
+        if s.get("parts") and not re.search(r'[*＊°"]', t):
+            continue
+        if not re.search(r"[²³⁴⁵⁶⁷⁸⁹*＊°]|\d[a-z][+-]|=$", t):
             continue
         source = fitz.Rect(s["box"])
-        if source.height > 34 or source.width > 550 or len(t) > 85:
+        if not line_region(page, source) or len(t) > 85:
             continue
         hits = [
             b

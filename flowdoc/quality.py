@@ -13,7 +13,7 @@ import pymupdf as fitz
 from docx.oxml.ns import qn
 from lxml import etree as ET
 
-from .write import compile_doc
+from .write import column_flow, compile_doc
 
 
 def flatten(blocks):
@@ -74,6 +74,23 @@ def compact(s):
 def math_symbols(expr):
     text = re.sub(r"\[([^\[\]/]+)/([^\[\]/]+)\]", r"\1\2", expr)
     return compact(re.sub(r"[_^]\{([^{}]+)\}", r"\1", text))
+
+
+def ordered_body(ir):
+    """XML serializes cells by row and column, even when detections arrive by column."""
+    for page in ir["pages"]:
+        for section in page["sections"]:
+            for column in section["columns"]:
+                for block in flatten(column_flow(ir, page, column)):
+                    if block["kind"] == "table":
+                        block = dict(
+                            block,
+                            cells=sorted(
+                                block["cells"], key=lambda c: (c["r"], c["c"])
+                            ),
+                        )
+                    for kind, value in pieces(block):
+                        yield math_symbols(value) if kind == "math" else compact(value)
 
 
 def inspect_docx(path, ir):
@@ -174,6 +191,13 @@ def inspect_docx(path, ir):
             raise ValueError("IR and DOCX equations differ")
         if images != len(nodes("w:drawing")):
             raise ValueError("IR and DOCX drawings differ")
+        body = next(root for root in roots if root.tag == qn("w:document"))
+        names = {qn("w:t"), qn("m:t")}
+        sequence = compact("".join(n.text or "" for n in body.iter() if n.tag in names))
+        if sequence != "".join(ordered_body(ir)):
+            raise ValueError(
+                "DOCX body order differs from the planned text and formulas"
+            )
         actual_slots = Counter()
         for low in nodes("m:limLow"):
             bar = low.find(qn("m:e") + "/" + qn("m:bar"))
@@ -257,6 +281,10 @@ def inspect_docx(path, ir):
                 bool(s.get("recovered")) for p in ir["pages"] for s in p["source"]
             ),
             ir_readback="ok",
+            ordered_body="ok",
+            observed_spans=sum(
+                len(p.get("evidence", {}).get("extracted", {})) for p in ir["pages"]
+            ),
         )
 
 

@@ -10,18 +10,31 @@ import numpy as np
 
 from .inference import raster
 from .markers import ring
+from .math_context import GRID_PX, INK_PIXELS, MARGIN, body_size, expand, sample
+from .math_context import ink as local_ink
 from .math_scan import normalize_latex
 from .parse import inside, overlap, rounded
 from .quality import math_symbols
 from .scan_math_regions import cluster, components, extent, stacks
 
 
-def number_and_body(page, region, models, context=()):
-    ink = sorted(components(page, region + (-0.7, -0.7, 0.7, 0.7)), key=lambda v: v.x0)
+def number_and_body(page, region, models, context=(), *, unit=None):
+    # The component pass already measured the row. Use it as the local unit
+    # when provided, independent of the page's MediaBox and magnification.
+    if unit is not None:
+        ink = local_ink(page, expand(region, unit, MARGIN / 2), unit)
+    else:
+        # The smallest surrounding stroke should fit the spare margin
+        # even for a stacked group spanning several baselines.
+        ink = components(page, expand(region, region.height, MARGIN / 2))
+    ink = sorted(ink, key=lambda v: v.x0)
     if len(ink) < 6:
         return
     first = ink[0]
-    if first.height < 5 or first.width > 0.38 * first.height:
+    if (
+        first.height < (unit / 2 if unit else median(b.height for b in ink) / 2)
+        or first.width > 0.38 * first.height
+    ):
         return
     other = next(
         (
@@ -37,12 +50,18 @@ def number_and_body(page, region, models, context=()):
     if not other:
         return
     r = first | other
-    tail = [b for b in ink if b.x0 > r.x1 - 0.1]
+    tail = [b for b in ink if b.x0 >= r.x1 - r.height / 100]
     if len(tail) < 3 or extent(tail).width < r.height * 2:
         return
+    # The first pass has already segmented these pixels at source zoom.
+    # An optional local recheck is instead sampled to the recognizer grid.
     reads = [
-        models.recognize(raster(page, (r + (-k, -k, k, k)) & page.rect, 5))
-        for k in (0.4, 1.3)
+        models.recognize(
+            sample(page, r, margin=margin, pixels=GRID_PX)
+            if unit
+            else raster(page, expand(r, r.height, margin) & page.rect, 5)
+        )
+        for margin in (MARGIN / 3, MARGIN)
     ]
     if reads[0][0] != reads[1][0] or min(q for t, q in reads) < 0.83:
         return
@@ -73,6 +92,7 @@ def number_and_body(page, region, models, context=()):
         if not tail:
             return
     labels = []
+    body_box = extent(tail)
     brace = tail[0]
     # A faint brace can break at the middle. Require independent circled row
     # labels before accepting a short isolated brace fragment.
@@ -115,6 +135,7 @@ def number_and_body(page, region, models, context=()):
         rows = [tail]
     return dict(
         box=extent(ink),
+        body_box=body_box,
         label=label,
         rows=rows,
         size=r.height,
@@ -125,21 +146,25 @@ def number_and_body(page, region, models, context=()):
 
 
 def regions(page, layout, spans, models):
-    if (
-        page.rect.get_area() > 900_000
-        or len(spans) > 180
-        or sum(len(s["text"]) for s in spans) > 1600
-    ):
+    em = body_size(spans)
+    if not em or not any(re.search(r"[×+÷=<>≤≥²³-]", s["text"]) for s in spans):
         return
-    if sum(bool(re.search(r"[×+÷=<>≤≥²³-]", s["text"])) for s in spans) < 3:
-        return
-    blocked = [d["box"] for d in layout if d["type"] in ("table", "image", "chart")]
-    em = median([s["size"] for s in spans if s["size"] > 5] or [10])
-    for row in cluster(components(page, page.rect, 2, dark=True), 1, max(3, em * 0.23)):
-        if not 10 < len(row) < 220:
+    blocked = [
+        d["box"] for d in layout if d["type"] in ("table", "image", "chart", "seal")
+    ]
+    # Bound the raster allocation, never reject a page by its physical size.
+    zoom = min(2, ((INK_PIXELS - 1) / page.rect.get_area()) ** 0.5)
+    if zoom * em < 8:
+        zoom = min(16 / em, ((INK_PIXELS - 1) / page.rect.get_area()) ** 0.5)
+        if zoom * em < 8:
+            return
+    for row in cluster(components(page, page.rect, zoom, dark=True), 1, em * 0.25):
+        if len(row) < 6:
             continue
-        groups = cluster(row, 0, max(16, em * 1.75))
-        if not 2 <= len(groups) <= 4:
+        groups = cluster(row, 0, em * 1.75)
+        # Recognize independent numbered regions. Row pairing is only
+        # meaningful for multiple adjacent regions; never require N columns.
+        if not groups:
             continue
         pairs = []
         for g in groups:
@@ -155,14 +180,20 @@ def regions(page, layout, spans, models):
             hit = [
                 s
                 for s in spans
-                if inside(s, r + (-1, -1, 1, 1)) or overlap(s["box"], r) > 0.48
+                if inside(s, expand(r, em)) or overlap(s["box"], r) > 0.48
             ]
             if not hit or any(
                 s["source"] != "ocr" or s.get("expr") or overlap(s["box"], r) < 0.24
                 for s in hit
             ):
                 break
-            context = [s for s in hit if re.search(r"[一-鿿]", s["text"])]
+            # Unknown scripts or words must not be swallowed by a formula.
+            context = [
+                s
+                for s in hit
+                if re.search(r"[A-Za-z]{3}", s["text"])
+                or any(c.isalpha() and not c.isascii() for c in s["text"])
+            ]
             found = number_and_body(page, r, models, context)
             if not found:
                 break
@@ -171,10 +202,14 @@ def regions(page, layout, spans, models):
         if len(pairs) != len(groups):
             continue
         nums = [int(p["label"][1:-1]) for p in pairs]
-        if all(a + 1 == b for a, b in zip(nums, nums[1:])) and len(
-            {s["id"] for p in pairs for s in p["hit"]}
-        ) == sum(len(p["hit"]) for p in pairs):
-            yield pairs
+        if len({s["id"] for p in pairs for s in p["hit"]}) == sum(
+            len(p["hit"]) for p in pairs
+        ):
+            if len(nums) > 1 and all(a + 1 == b for a, b in zip(nums, nums[1:])):
+                yield pairs
+            else:
+                for pair in pairs:
+                    yield [pair]
 
 
 def crop_line(row, em):
@@ -196,8 +231,10 @@ def rec_line(page, r, models):
     values = []
     for z in (5, 6, 4):
         t, q = models.recognize(raster(page, r, z))
-        t = "".join(t.split()).replace("−", "-").replace("﹣", "-").replace("α", "a")
-        if q >= 0.83 and re.fullmatch(r"[a-zA-Z0-9\-+÷×=<>≤≥().·²³⁴⁵⁶⁷⁸⁹①-⑳]+", t):
+        t = "".join(t.split()).replace("−", "-").replace("﹣", "-")
+        if q >= 0.83 and re.fullmatch(
+            r"[a-zA-ZΑ-Ωα-ω0-9\-+÷×=<>≤≥().·²³⁴⁵⁶⁷⁸⁹①-⑳]+", t
+        ):
             values.append((t, q))
     if not values:
         return "", 0.0
@@ -230,9 +267,11 @@ def reconcile(expr, text):
 
 def read_expression(page, row, em, models):
     rect, punct = crop_line(row, em)
-    if min(rect.height, rect.width) < 3:
+    if min(rect.height, rect.width) < em / 4:
         return
     line, q = rec_line(page, rect, models)
+    if re.search("[Α-Ωα-ω]", line):
+        return  # outside the supported decoder grammar
     marker = ""
     if line and re.search("[①-⑳]$", line):
         rings = [
@@ -282,8 +321,7 @@ def decode_row(models, im, line, q, marker, punct):
         val = normalize_latex(tex)
         if not val or score < 0.87:
             continue
-        if q >= 0.865:
-            val = reconcile(val, line)
+        # Count the raw model votes before selecting a corroborated operator.
         seen[val] += 1
         scores[val] = max(score, scores.get(val, 0))
         if seen[val] >= 2 and scores[val] > 0.91:
@@ -294,7 +332,19 @@ def decode_row(models, im, line, q, marker, punct):
                 != re.sub(r"\D", "", val)
             ):
                 return
-            return val + marker + punct, scores[val]
+            if q >= 0.865:
+                normalized = unicodedata.normalize("NFKC", line)
+                # Incompatible variable case or alphabet is not a spelling fix.
+                source = "".join(c for c in normalized if c.isalpha())
+                output = "".join(c for c in val if c.isalpha())
+                if any(not c.isascii() for c in source) or (
+                    source.casefold() == output.casefold() and source != output
+                ):
+                    return
+                consensus = reconcile(val, line)
+            else:
+                consensus = val
+            return consensus + marker + punct, scores[val]
 
 
 def rescue_rows(page, part, rows, models):
@@ -348,7 +398,7 @@ def rescue_rows(page, part, rows, models):
         if not re.search(r"\^\{-\d+\}", val):
             return
         raw = "".join(s["text"] for s in sorted(part["hit"], key=lambda s: s["box"][0]))
-        raw = unicodedata.normalize("NFKC", raw).replace("°", "0")
+        raw = unicodedata.normalize("NFKC", raw)
         digits = re.sub(r"\D", "", raw)
         evidence = re.sub(r"\D", "", part["label"] + val)
         chars = iter(evidence)
@@ -404,21 +454,9 @@ def recover_worked(page, layout, spans, models, issues):
                         box=rounded(part["box"]),
                     )
                 )
-                # A short detached OCR token can conflate ≥ and a leading 2.
-                # Only override it for an independently decoded stacked fraction
-                # whose entire right hand side agrees, including the units digit.
-                if not (
-                    len(conflicts) == 1
-                    and conflicts[0].startswith("2")
-                    and len(rows) == 1
-                    and rows[0][1] >= 0.96
-                    and "/" in expr
-                    and re.search(r"≥" + conflicts[0][1:] + r"[;.]?$", expr)
-                    and any(
-                        re.fullmatch(conflicts[0] + r"[;；.]?", s["text"]) for s in hit
-                    )
-                ):
-                    continue
+                # A numeric disagreement cannot be resolved by guessing
+                # which digit might have been a comparison operator.
+                continue
             if any(s.get("expr") for s in hit):
                 continue
             r = part["box"]
@@ -440,7 +478,7 @@ def recover_worked(page, layout, spans, models, issues):
                     expr=expr,
                     system=exprs if len(exprs) > 1 else None,
                     confidence=min(t[1] for t in rows),
-                    exercise_row=j,
+                    **({"exercise_row": j} if len(parts) > 1 else {}),
                     **({"row_votes": part["row_votes"]} if "row_votes" in part else {}),
                 )
             )

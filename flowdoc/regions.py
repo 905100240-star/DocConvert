@@ -8,6 +8,7 @@ import numpy as np
 import pymupdf as fitz
 
 from .parse import inside, linestring, overlap, rounded, row_groups, union
+from .table_grid import MAX_COLUMN_EDGES
 
 
 def graphics(page, layout, spans, images, issues):
@@ -172,7 +173,7 @@ def more_tables(page, layout, spans, tabs, figs, issues):
             ]
             ys = [r[1]] + [(a + b) / 2 for a, b in zip(centers, centers[1:])] + [r[3]]
         if (
-            not 3 <= len(xs) <= 65
+            not 3 <= len(xs) <= MAX_COLUMN_EDGES
             or not 3 <= len(ys) <= 201
             or min(np.diff(xs)) < 3
             or min(np.diff(ys)) < 3

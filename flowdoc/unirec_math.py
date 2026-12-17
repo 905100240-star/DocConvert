@@ -1,19 +1,94 @@
 """Re-read ambiguous, labelled algebra lines. Only corroborated parts enter Word."""
 
 import re
+import unicodedata
 
 import pymupdf as fitz
 
-from .inference import raster
+from .math_context import (
+    GRID_PX,
+    LABEL,
+    LINE_PX,
+    MARGIN,
+    algebra_signal,
+    expand,
+    ink,
+    line_region,
+    protected,
+    sample,
+)
 from .math_scan import normalize_latex
 from .parse import overlap, rounded
 from .quality import math_symbols
-from .scan_math_regions import components, stacks
+from .scan_math_regions import stacks
 from .verify_math import linear
 
-LABEL = re.compile(r"^\(\d{1,2}\)")
 MATH = re.compile(r"\\\((.*?)\\\)|\\\[(.*?)\\\]")
 FRACTION = re.compile(r"\[(\d{1,3})/(\d{1,3})\]")
+
+
+def source_connectors(raw, parts):
+    """Match non-mathematical tokens in order and keep the source glyphs.
+
+    Formula readers may normalize spaces, punctuation or word boundaries. An
+    unfamiliar word in the original must not disappear inside a formula.
+    """
+    normalized = linear(raw)
+    candidate = linear("".join(p["text"] for p in parts))
+
+    # Preserve all prose outside the supported ASCII algebra alphabet.
+    def words(s):
+        return [c for c in s if c.isalpha() and not c.isascii()]
+
+    if words(normalized) != words(candidate):
+        return
+    # Never fold differently cased variables to the same mathematical symbol.
+    letters_raw = re.findall(r"[a-zA-Z]", normalized)
+    letters_new = re.findall(r"[a-zA-Z]", candidate)
+    if len(letters_raw) == len(letters_new) and any(
+        old != new and old.casefold() == new.casefold()
+        for old, new in zip(letters_raw, letters_new)
+    ):
+        return
+    original = []
+    start = 0
+    indices = [
+        i for i, c in enumerate(raw) for _ in unicodedata.normalize("NFKC", c).strip()
+    ]
+    for part in parts:
+        if part.get("expr"):
+            original.append(part.copy())
+            continue
+        literal = part["text"].strip()
+        if not literal:
+            continue
+        # Normalization only affects comparison. Copy punctuation, case and
+        # whitespace from the source rather than re-emitting the decoder text.
+        token = linear(literal)
+        if not token:
+            return
+        pos = normalized.find(token, start)
+        if pos < 0:
+            return
+        end = pos + len(token)
+        if end > len(indices):
+            return
+        a, b = indices[pos], indices[end - 1] + 1
+        while a and raw[a - 1].isspace():
+            a -= 1
+        while b < len(raw) and raw[b].isspace():
+            b += 1
+        original.append(dict(text=raw[a:b]))
+        start = end
+    # A changed Latin word or a code is ambiguous. Protect whole words
+    # without confusing adjacent single-letter algebraic variables.
+    words_raw = re.findall(r"[a-zA-Z]{3,}", raw)
+    words_new = re.findall(r"[a-zA-Z]{3,}", "".join(p["text"] for p in original))
+    if words_raw != words_new:
+        return
+    if raw.strip()[-1:] in (".", "。", ";", "；"):
+        original.append(dict(text=raw.strip()[-1]))
+    return original
 
 
 def split_line(text):
@@ -21,7 +96,7 @@ def split_line(text):
     parts = []
     end = 0
     for m in MATH.finditer(text):
-        prose = "".join(text[end : m.start()].split())
+        prose = text[end : m.start()].strip()
         expr = normalize_latex((m[1] or m[2]).replace("~", " "), signed_powers=True)
         if not expr or expr[-1] in "+-×÷·=,":
             return
@@ -31,7 +106,7 @@ def split_line(text):
             expr = parts.pop()["expr"] + "," + expr
         elif prose:
             if not re.fullmatch(
-                r"(?:\(\d{1,2}\))?[,，]?[一-鿿]{0,8}[：:]?", linear(prose)
+                r"(?:\(\d{1,2}\))?[,，]?[^\W\d_]*[：:]?", linear(prose)
             ):
                 return
             parts.append(dict(text=prose))
@@ -39,9 +114,9 @@ def split_line(text):
         end = m.end()
     if not parts:
         return
-    tail = "".join(text[end:].split())
+    tail = text[end:].strip()
     if tail:
-        if not re.fullmatch(r"[一-鿿]{1,8}[。.]?", tail):
+        if not re.fullmatch(r"[^\W\d_]+[。.]?", "".join(tail.split())):
             return
         parts.append(dict(text=tail))
     if (
@@ -62,18 +137,20 @@ def agrees_with_line(raw, rec, parts):
     label = LABEL.match(source)
     if not label or not annotated.startswith(label[0]) or "^{" not in annotated:
         return False
-    if re.findall(r"[一-鿿]+", source) != re.findall(r"[一-鿿]+", annotated):
+    if not source_connectors(raw, parts):
         return False
     if re.findall(r"[=+÷×·-]", source) != re.findall(r"[=+÷×·-]", annotated):
         return False
     # Do not allow a digit to move between two equalities, or a model
     # to change a coefficient that was already present in the source line.
-    for left, right in zip(source.split("=")[1:], annotated.split("=")[1:], strict=True):
+    for left, right in zip(
+        source.split("=")[1:], annotated.split("=")[1:], strict=True
+    ):
         literal = re.match(r"-?\d+", left)
-        if literal and not re.match(re.escape(literal[0])+r"(?!\d)", right):
+        if literal and not re.match(re.escape(literal[0]) + r"(?!\d)", right):
             return False
     digits = iter(re.findall(r"\d+", annotated))
-    if not all(n in digits for n in re.findall(r"\d+", linear(raw.replace("㎡","m")))):
+    if not all(n in digits for n in re.findall(r"\d+", source)):
         return False
     # The line recognizer can see a stacked fraction as an isolated glyph.
     # Only these slots can be ignored, and each stack is verified separately.
@@ -84,23 +161,25 @@ def agrees_with_line(raw, rec, parts):
     pattern = r"(?:[a-zA-Z_?])?".join(re.escape(x) for x in FRACTION.split(stem)[::3])
     if not re.fullmatch(pattern, linear(rec)):
         return False
-    if not has_stack and not re.search("[一-鿿]", source):
+    if not has_stack and not any(not part.get("expr") for part in parts):
         return math_symbols(annotated) == source and bool(re.search("[²³⁴⁵⁶⁷⁸⁹]", rec))
     return True
 
 
 def verify_fractions(page, box, parts, models):
     wanted = FRACTION.findall("".join(p.get("expr", "") for p in parts))
-    area = (box + (-1.5, -1.5, 1.5, 1.5)) & page.rect
-    found = stacks(components(page, area, dark=True), area)
+    area = expand(box, box.height) & page.rect
+    found = stacks(ink(page, area, box.height), area, tolerance=box.height / 96)
     if len(wanted) != len(found) or len(found) > 4:
         return
     trace = []
     for (top, bottom), rect in zip(wanted, found):
-        r = (rect + (-0.85, -0.3, 0.85, 0.3)) & page.rect
+        # Allow a narrow stroke of whitespace outside each observed stack.
+        dx, dy = rect.width * MARGIN, rect.height * MARGIN / 4
+        r = (rect + (-dx, -dy, dx, dy)) & page.rect
         for digits, lo, hi in ((top, 0, 0.46), (bottom, 0.54, 1)):
             clip = fitz.Rect(r.x0, r.y0 + lo * r.height, r.x1, r.y0 + hi * r.height)
-            t, q = models.recognize(raster(page, clip, 8))
+            t, q = models.recognize(sample(page, clip, margin=0, pixels=GRID_PX))
             if t.strip() != digits or q < 0.95:
                 return
             trace.append(dict(box=rounded(clip), digits=digits, score=q))
@@ -108,11 +187,7 @@ def verify_fractions(page, box, parts, models):
 
 
 def recover(page, spans, layout, recognizer, models, issues):
-    blocked = [
-        v["box"]
-        for v in layout
-        if v["type"] in ("table", "image", "chart", "seal") and v["score"] > 0.46
-    ]
+    blocked = protected(layout)
     budget = 6
     for s in spans:
         if not budget:
@@ -127,25 +202,19 @@ def recover(page, spans, layout, recognizer, models, issues):
             continue
         t = s["text"]
         b = fitz.Rect(s["box"])
-        if not (
-            8 <= len(t) <= 115
-            and LABEL.match(linear(t))
-            and re.search("[a-zA-Z]", t)
-            and re.search("[=+×÷·−-]", t)
-            and re.search("[²³⁴⁵⁶⁷⁸⁹㎡÷]|已知|求|其中|若", t)
-            and 6 <= b.height <= 36
-            and 3 * b.height <= b.width <= 540
-        ):
+        if not line_region(page, b) or not algebra_signal(t):
             continue
-        if any(overlap(b, v) > 0.08 for v in blocked) or any(
-            other is not s and overlap(other["box"], b) > 0.1 for other in spans
+        guard = expand(b, b.height, 2 * MARGIN)
+        if any(guard.intersects(fitz.Rect(v)) for v in blocked) or any(
+            other is not s and overlap(other["box"], guard) > 0.1 for other in spans
         ):
             continue
         budget -= 1
         reads = []
-        for pad, z in [(1.5, 4), (3, 5.5)]:
-            box = (b + (-pad, -pad, pad, pad)) & page.rect
-            result, score = recognizer.read(raster(page, box, z))
+        for margin, pixels in [(MARGIN, LINE_PX), (2 * MARGIN, GRID_PX)]:
+            result, score = recognizer.read(
+                sample(page, b, margin=margin, pixels=pixels)
+            )
             parts = split_line(result) if score >= 0.85 else None
             if not parts:
                 break
@@ -161,7 +230,7 @@ def recover(page, spans, layout, recognizer, models, issues):
             )
             continue
         parts = reads[0]["parts"]
-        rec, q = models.recognize(raster(page, b, 5))
+        rec, q = models.recognize(sample(page, b, margin=0, pixels=GRID_PX))
         proof = None
         if q >= 0.84 and agrees_with_line(t, rec, parts):
             proof = verify_fractions(page, b, parts, models)
@@ -174,6 +243,9 @@ def recover(page, spans, layout, recognizer, models, issues):
                     box=s["box"],
                 )
             )
+            continue
+        parts = source_connectors(t, parts)
+        if not parts:
             continue
         s.update(
             initial=[s.copy()],

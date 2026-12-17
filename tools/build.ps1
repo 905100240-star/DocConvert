@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 $python = Join-Path (Get-Location) '.venv\Scripts\python.exe'
-$release = if ($PaddleVL) { 'v8' } elseif ($UniRec) { 'v7-unirec' } else { 'v7' }
+$release = if ($PaddleVL) { 'v8.2' } elseif ($UniRec) { 'v8.2-unirec' } else { 'v8.2-core' }
 $desktop = Join-Path (Get-Location) "output/$release/desktop"
 $dest = [IO.Path]::GetFullPath((Join-Path $desktop 'FlowDoc'))
 $extraFiles = @()

@@ -148,12 +148,98 @@ def compare(directory, a="v8", b="v81"):
     )
 
 
+def add_layout(report, directory, rendered, prefix, baseline, candidate):
+    """Compare Word renders with source coordinates only on matched pages."""
+    import pymupdf as fitz
+
+    from tools.layout_benchmark import measure, summarize
+
+    pairs = {"text": [], "images": []}
+    totals = Counter()
+    by_document = {}
+    for row in report["results"]:
+        key = row["key"]
+        pdfs = []
+        for version in (baseline, candidate):
+            base = rendered / f"{prefix}-{version}-{key}"
+            if sha(base.with_suffix(".docx")) != sha(
+                directory / version / (key + ".docx")
+            ):
+                raise ValueError(f"Word render input does not match {key}")
+            pdfs.append(base.with_suffix(".pdf"))
+        a, b = pdfs
+        ir = read(directory / baseline / (key + ".json"))
+        after = read(directory / candidate / (key + ".json"))
+        row["ordered_body"] = after["quality"].get("ordered_body")
+        row["change_stages"] = dict(
+            Counter(
+                i["phase"]
+                for p in after["pages"]
+                for i in p.get("evidence", {}).get("changes", [])
+            )
+        )
+        row["issues"] = dict(Counter(i["code"] for i in after["issues"]))
+        n = len(ir["pages"])
+        with fitz.open(a) as left, fitz.open(b) as right:
+            totals.update(
+                expected=n,
+                baseline=len(left),
+                current=len(right),
+                baseline_match=int(len(left) == n),
+                current_match=int(len(right) == n),
+            )
+            row["render"] = [n, len(left), len(right)]
+            if len(left) != n or len(right) != n:
+                continue
+        try:
+            observed = measure(ir, a, b)
+        except ValueError as exc:
+            row["alignment_exclusion"] = str(exc)
+            continue
+        if observed["text"]:
+            by_document[key] = summarize(observed)["text"]
+        for kind, values in observed.items():
+            pairs[kind].extend(values)
+
+    def named(data):
+        return {
+            "common": data["count"],
+            baseline: data.get("v4"),
+            candidate: data.get("v5"),
+        }
+
+    report["alignment"] = {
+        kind: named(stats) for kind, stats in summarize(pairs).items()
+    }
+    report["pages"] = totals
+    report["per_scan_text"] = {key: named(data) for key, data in by_document.items()}
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("directory", type=Path)
     ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--baseline", default="v8")
+    ap.add_argument("--candidate", default="v81")
+    ap.add_argument(
+        "--rendered",
+        type=Path,
+        help="Directory of PREFIX-VERSION-KEY.docx and its corresponding Word PDF",
+    )
+    ap.add_argument("--prefix", default="run")
     args = ap.parse_args()
-    report = compare(args.directory)
+    if args.baseline == args.candidate:
+        ap.error("Choose two different versions")
+    report = compare(args.directory, args.baseline, args.candidate)
+    if args.rendered:
+        add_layout(
+            report,
+            args.directory,
+            args.rendered,
+            args.prefix,
+            args.baseline,
+            args.candidate,
+        )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf8"

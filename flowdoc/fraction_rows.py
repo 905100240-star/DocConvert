@@ -44,6 +44,13 @@ def series(page, rect, spans, models, em, index, find_bars):
         return
     if any(overlap(s["box"], box) < 0.65 for s in hit):
         return
+    # An isolated dot cannot establish the punctuation system of the page.
+    # Preserve the read sequence only if all the measured gaps are accounted for.
+    punctuation = "".join(
+        re.sub(r"[\d\s]", "", s["text"]) for s in sorted(hit, key=lambda s: s["box"][0])
+    )
+    if len(punctuation) != len(seq) - 1:
+        return
     values = []
     for b in seq:
         result = infer_expr(models, raster(page, b, 6), "")
@@ -64,7 +71,9 @@ def series(page, rect, spans, models, em, index, find_bars):
         for t in re.findall(r"\d+", s["text"])
     ):
         return
-    expr = "、".join(v["expr"] for v in values)
+    expr = values[0]["expr"] + "".join(
+        sep + v["expr"] for sep, v in zip(punctuation, values[1:])
+    )
     item = dict(
         id=f"{page.number + 1}:series.{index}",
         box=box,
@@ -86,12 +95,12 @@ def series(page, rect, spans, models, em, index, find_bars):
 
 
 def check_context(page, s, models):
-    """Only fix a colon next to a blank or a triangle misread as a capital A."""
+    """Never replace a letter with a placeholder on contextual evidence."""
     if s["source"] != "ocr" or s.get("expr"):
         return
     norm = lambda val: unicodedata.normalize("NFKC", "".join(val.split()))
     old = norm(s["text"])
-    if "(A)" not in old and not (old.endswith(":") and re.search(r"[÷×]\d+:$", old)):
+    if not re.fullmatch(r"[\d+×÷()\-]+:", old):
         return
     variants = []
     for pad in (0.5, 1.0):
@@ -104,9 +113,29 @@ def check_context(page, s, models):
     if variants[0] != variants[1]:
         return
     new = variants[0]
-    if old != new and (
-        new.replace("(▲)", "(A)") == old or new == old[:-1] + "=" and old.endswith(":")
-    ):
+    if new == old[:-1] + "=":
+        # A colon can denote a ratio. Confirm two thin and aligned bars
+        # before changing it, and preserve all original spacing.
+        crop = raster(page, fitz.Rect(s["box"]), 6)
+        mask = np.uint8(cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY) < 155)
+        glyphs = cv2.connectedComponentsWithStats(mask)[2][1:]
+        bars = sorted(
+            [
+                (x, y, w, h)
+                for x, y, w, h, _ in glyphs
+                if w > 3 * h and x + w > mask.shape[1] - mask.shape[0] / 3
+            ]
+        )
+        if len(bars) != 2:
+            return
+        (x, y, w, h), (a, b, c, d) = bars
+        if (
+            abs(x - a) > max(h, d)
+            or abs(w - c) > max(h, d)
+            or not max(h, d) < abs(y - b) < w
+        ):
+            return
+        new = re.sub(r"[:：](?=\s*$)", "=", s["text"])
         s.update(initial=[dict(s)], text=new, method="fraction_context")
 
 

@@ -57,9 +57,81 @@ COMMANDS = {
 }
 
 
+def _script_text(src):
+    """Preserve Unicode script runs before normalizing full-width punctuation."""
+    segments = []
+    marker = ""
+    for c in unicodedata.normalize("NFC", src):
+        kind = unicodedata.decomposition(c).split(" ")[0]
+        current = {"<super>": "^", "<sub>": "_"}.get(kind, "")
+        if marker != current:
+            if marker:
+                segments.append("}")
+            if current:
+                if not segments or (
+                    not segments[-1].isalnum()
+                    and segments[-1] != ")"
+                    and not (marker == "_" and current == "^")
+                ):
+                    return
+                segments.append(current + "{")
+            marker = current
+        if current:
+            literal = unicodedata.normalize("NFKC", c).replace("−", "-")
+            if not re.fullmatch(r"[a-zA-Z0-9+-]", literal):
+                return
+            segments.append(literal)
+        elif kind in ("<square>", "<fraction>", "<circle>"):
+            return
+        else:
+            segments.append(c)
+    if marker:
+        segments.append("}")
+    return unicodedata.normalize("NFKC", "".join(segments))
+
+
+def _ordered_groups(text):
+    stack = []
+    pairs = {")": "(", "]": "[", "}": "{"}
+    for c in text:
+        if c in pairs.values():
+            stack.append(c)
+        elif c in pairs and (not stack or stack.pop() != pairs[c]):
+            return False
+    return not stack
+
+
+def _readable_line(evidence):
+    """Only a complete linear OCR expression can veto a different decode.
+
+    Fragments from stacked fractions and malformed OCR need their separate
+    image evidence. A recognizable source line has both operands and a
+    well-formed baseline operator, optionally followed by an answer sign.
+    """
+    s = _script_text(evidence)
+    if not s:
+        return
+    s = "".join(s.split()).replace("−", "-")
+    if not _ordered_groups(s):
+        return
+    # Analyze the baseline separately from existing digit and letter scripts.
+    base = re.sub(r"[_^]\{[a-zA-Z0-9]+\}", "", s)
+    if not re.fullmatch(r"[a-zA-Z0-9π()×÷·+%=<>≤≥≈≠±.,-]+", base):
+        return
+    if re.search(r"[a-zA-Z]{3}|[.]([.]|$)|[=+×÷·-]{2}", base):
+        return
+    if not re.search(r"[a-zA-Z0-9π)%][×÷·+=<>≤≥≈≠±-][a-zA-Z0-9π(]", base):
+        return
+    if not re.search(r"[a-zA-Z0-9π)%]=?$", base):
+        return
+    return s
+
+
 def normalize_latex(src, *, signed_powers=False):
     """Allow only a small math grammar. Never evaluate TeX or pass it to an external process."""
-    v = unicodedata.normalize("NFKC", src)
+    v = _script_text(src)
+    if not v:
+        return None
     if signed_powers:
         # Only unwrap a single expression. Do not flatten matrices or multiline TeX.
         wrapper = re.fullmatch(
@@ -110,7 +182,7 @@ def normalize_latex(src, *, signed_powers=False):
         return None
     if re.search(r"[a-zA-Z]{3}|[=÷×+]{2}|[,{]$|^[-+.]{2}", v):
         return None
-    if any(v.count(a) != v.count(b) for a, b in ("()", "[]", "{}")):
+    if not _ordered_groups(v):
         return None
     cleaned = re.sub(r"[_^]\{[0-9a-zA-Z]+\}", "", v)
     if signed_powers:
@@ -219,14 +291,31 @@ def split_row(page, rect, em):
     return crops
 
 
-def infer_expr(models, img, evidence, *, edge=False):
+def infer_expr(models, img, evidence, *, edge=False, observed_fractions=0):
     candidates = []
     signatures = Counter()
     height = img.shape[0]
     decimals = re.findall(r"(?<!\d)\d+\.\d+", evidence)
 
+    # OCR concatenation across stacked baselines is not a linear expression.
+    # Require every visible fraction stack to survive as a separate node.
+    complete = None if observed_fractions else _readable_line(evidence)
+
     def consistent(v):
-        if "%" in evidence and "%" not in v:
+        if observed_fractions and v.count("/") != observed_fractions:
+            return False
+        if complete is not None and v != complete:
+            return False
+        if (
+            evidence.count("%") + evidence.count("％") != v.count("%")
+            and evidence.strip()
+        ):
+            return False
+        # Cross-check the variable case where OCR and formula recognition
+        # differ only in case. Never silently turn a letter into a percent sign.
+        source = "".join(c for c in evidence if c.isalpha())
+        output = "".join(c for c in v if c.isalpha())
+        if source and source.casefold() == output.casefold() and source != output:
             return False
         # Compare decimal positions only where the same contiguous digits occur.
         return all(d in v or d.replace(".", "") not in v for d in decimals)
@@ -250,9 +339,8 @@ def infer_expr(models, img, evidence, *, edge=False):
         tex, score = models.formula(rgb)
         v = normalize_latex(tex)
         if v and score > 0.82:
-            v = v.replace("X", "x")
-            if "%" in evidence and "%" not in v and re.search(r"\d%=", evidence):
-                v = re.sub(r"(?<=\d)[x×](?==|$)", "%", v)
+            # Preserve the recognized case. A letter or multiplication
+            # glyph cannot stand in for a missing percentage sign.
             candidates.append((v, score, tex))
             signatures[v] += 1
             if signatures[v] >= 2 and consistent(v):
@@ -319,9 +407,11 @@ def confirm_plain(models, img, evidence):
 
     def canonical(s):
         v = "".join(unicodedata.normalize("NFKC", s).split()).replace("−", "-")
-        return re.sub(r"(?<=\d)[xX](?=\d)", "×", v)
+        return v
 
-    original = canonical(evidence)
+    # A keyboard x between two numbers can suggest multiplication, but only
+    # corroborate the sign if BOTH image reads contain the actual glyph.
+    original = re.sub(r"(?<=\d)[xX](?=\d)", "×", canonical(evidence))
     if not re.fullmatch(
         r"(?:\(\d{1,2}\))?\d+(?:[.,]\d+)?(?:[×÷+-]\d+(?:[.,]\d+)?){1,6}=?", original
     ):
@@ -363,7 +453,7 @@ def recover_math(page, layout, spans, models, issues):
             if any(
                 s.get("expr")
                 or s["source"] != "ocr"
-                or (s["text"] != "一" and re.search("[\u3400-\u9fff]", s["text"]))
+                or re.search("[\u3400-\u9fff]", s["text"])
                 or overlap(s["box"], window) < 0.48
                 for s in hit
             ):
@@ -412,14 +502,14 @@ def recover_math(page, layout, spans, models, issues):
                 if s["confidence"] > 0.94
                 for group in re.findall(r"\d{2,}", s["text"])
             )
-            reverse_read = (
-                approx
-                and len(hit) == 1
-                and text.startswith("=")
-                and result["votes"] >= 2
-            )
-            if not reverse_read and (
-                conflict
+            complete = _readable_line(text.removeprefix(prefix))
+            if (
+                (
+                    complete is not None
+                    and complete != expr
+                    and result.get("method") != "plain_agreement"
+                )
+                or conflict
                 or (
                     len(hit) == 1
                     and hit[0]["confidence"] > 0.94

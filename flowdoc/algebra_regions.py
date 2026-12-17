@@ -4,6 +4,7 @@ import re
 from collections import Counter
 
 from .inference import raster
+from .math_context import divided, line_region, protected
 from .mixed_detect import chunks, region
 from .parse import overlap, rounded, union
 from .quality import math_symbols
@@ -11,9 +12,16 @@ from .scan_math_regions import components
 from .verify_math import contrast_read, linear
 
 LABEL = re.compile(r"^\(\d{1,2}\)")
-POWER_TASK = re.compile(
-    r"\(\d{1,2}\)[一-鿿]{1,5}([^一-鿿]{6,48}),[一-鿿]{1,4}([a-z]\d?[a-z][+-][^一-鿿]{1,18})[一-鿿]{1,5}[。.]?"
-)
+
+
+def power_clauses(text):
+    """Locate givens and a target by mathematical grammar, not a prompt."""
+    if not LABEL.match(linear(text)):
+        return
+    clauses = [linear(text[i:j]) for i, j, is_expr in chunks(text) if is_expr]
+    if len(clauses) != 2 or clauses[0].count("=") < 2 or "=" in clauses[1]:
+        return
+    return clauses
 
 
 def candidate(page, models, area):
@@ -40,29 +48,36 @@ def agreed_powers(given, goal, raw, alt):
         re.findall("[a-z]", target[2])
     ):
         return False
+    confirmed = set()
     for text in (raw, alt):
-        line = POWER_TASK.fullmatch(linear(text))
-        if not line or line[2] != math_symbols(goal):
+        line = power_clauses(text)
+        if not line or line[1] != math_symbols(goal):
             return False
-        facts = line[1].split(",")
+        facts = line[0].split(",")
         if len(facts) != len(pairs):
             return False
-        for v, m in zip(facts, pairs):
-            if not re.fullmatch(m[1] + r"[a-zA-Z0-9*°]?=" + re.escape(m[3]), v):
+        for index, (v, m) in enumerate(zip(facts, pairs)):
+            if v == m[1] + m[2] + "=" + m[3]:
+                confirmed.add(index)
+            # An explicitly read exponent must agree. Missing glyphs still
+            # need the independent formula crop and complete target clause.
+            if not re.fullmatch(
+                m[1] + "(?:" + re.escape(m[2]) + r"|[*°])?=" + re.escape(m[3]), v
+            ):
                 return False
-    return True
+    # Given the complete, distinct symbol set, only the final missing
+    # binding is uniquely determined. Two unknowns admit permutations.
+    return len(pairs) - len(confirmed) <= 1
 
 
 def decode_powers(page, models, hit, alt, locate):
     if len(hit) != 1:
         return
     raw = hit[0]["text"]
-    if not POWER_TASK.fullmatch(linear(raw)) or not POWER_TASK.fullmatch(linear(alt)):
+    if not power_clauses(raw) or not power_clauses(alt):
         return
     spans = list(chunks(alt))
     source = list(chunks("".join(raw.split())))
-    if [expr for x, y, expr in spans] != [False, False, True, False, True, False]:
-        return
     if [s[2] for s in source] != [s[2] for s in spans]:
         return
     parts = []
@@ -83,7 +98,9 @@ def decode_powers(page, models, hit, alt, locate):
         val, proof = result
         parts.append(dict(text=math_symbols(val), expr=val))
         evidence.append(dict(proof, expr=val))
-    if agreed_powers(parts[2]["expr"], parts[4]["expr"], raw, alt):
+    if len(evidence) == 2 and agreed_powers(
+        evidence[0]["expr"], evidence[1]["expr"], raw, alt
+    ):
         return dict(
             method="inline_algebra",
             text="".join(r["text"] for r in parts),
@@ -115,10 +132,15 @@ def decode_algebra(page, models, hit, alt, locate):
     # A multiplication dot between parentheses can be read as a full stop.
     if linear(alt).replace(".(", "·(") != val:
         return
-    if raw.replace(".(", "·(") != val and not (
-        raw == val.replace("÷", "+") and val.count("÷") == 1 and raw.count("[") == 1
-    ):
-        return
+    if raw.replace(".(", "·(") != val:
+        # Operators need stroke evidence. Bracket shape and count do
+        # not imply a particular operation.
+        if (
+            val.count("÷") != 1
+            or raw != val.replace("÷", "+")
+            or len(divided(page, found[0])) != 1
+        ):
+            return
     if raw != val:
         local, q = models.recognize(raster(page, found[0], 4))
         if q < 0.88 or linear(local).replace(".(", "·(") != math_symbols(body):
@@ -133,11 +155,7 @@ def decode_algebra(page, models, hit, alt, locate):
 
 
 def algebra_regions(page, spans, layout, models, issues, regions):
-    blocked = [
-        d["box"]
-        for d in layout
-        if d["type"] in ("image", "table", "chart") and d["score"] > 0.5
-    ]
+    blocked = protected(layout)
     # Preselect lines from the original evidence to bound recognition cost.
     eligible = []
     for s in spans:
@@ -151,7 +169,7 @@ def algebra_regions(page, spans, layout, models, issues, regions):
         raw = linear(s["text"])
         if ("[" in raw and "]" in raw and re.search("[a-z]", raw)) or (
             LABEL.match(raw)
-            and (POWER_TASK.fullmatch(raw) or re.search(r"\)[a-z][+-][a-z]", raw))
+            and (power_clauses(raw) or re.search(r"\)[A-Za-z][+-][A-Za-z]", raw))
         ):
             eligible.append(s)
     if not eligible:
@@ -160,7 +178,7 @@ def algebra_regions(page, spans, layout, models, issues, regions):
     for box in regions:
         if not budget:
             break
-        if not 5 < box.height < 32 or not 3 * box.height < box.width < 500:
+        if not line_region(page, box):
             continue
         if not any(v in spans and overlap(v["box"], box) > 0.65 for v in eligible):
             continue
@@ -184,7 +202,13 @@ def algebra_regions(page, spans, layout, models, issues, regions):
         if q < 0.85 or not LABEL.match(linear(alt)):
             continue
         peaks = [box.x0 + x * box.width for c, x in zip(line, pos) if c.strip()]
-        group = components(page, box + (-0.4, -1.7, 0.5, 1.7), dark=True)
+        if len(peaks) != len(alt):
+            continue
+        group = components(
+            page,
+            box + (-box.height / 24, -box.height / 6, box.height / 24, box.height / 6),
+            dark=True,
+        )
 
         def locate(start, end):
             return region(group, peaks, start, end, box)

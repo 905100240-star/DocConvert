@@ -8,6 +8,7 @@ import numpy as np
 import pymupdf as fitz
 
 from .inference import raster
+from .math_context import line_region
 from .parse import union
 from .quality import math_symbols
 from .scan_math_regions import components, extent
@@ -32,16 +33,43 @@ def same_glyph(page, a, b):
     return float(np.mean(cv2.absdiff(patch(a), patch(b)))) < 32
 
 
+def paired_clauses(text):
+    """Split two mathematical clauses only where CJK script boundaries are explicit.
+
+    Geometry below estimates a full-width glyph advance. An unsupported
+    connector (including spaced Latin prose) stays in the original OCR line.
+    """
+    if not re.match(r"[（(]\d+[)）]", text):
+        return
+    pieces = re.split(r"([一-鿿]+)", text)
+    if len(pieces) != 7:
+        return
+    label, lead, source, bridge, goal, tail, stop = pieces
+    if not (
+        re.fullmatch(r"[（(]\d+[)）]", label)
+        and re.fullmatch(r"[.。？?]?", stop)
+        and source.endswith((",", "，"))
+        and goal
+    ):
+        return
+    prefix = label + lead
+    if source[0] in ":：":
+        prefix += source[0]
+        source = source[1:]
+    if not source or "=" not in source or "=" in goal:
+        return
+    return prefix, source[:-1], source[-1] + bridge, goal, tail + stop
+
+
 def split_powers(page, s, models):
     """Use measured glyphs to verify a detached script the decoder may omit."""
-    txt = "".join(s["text"].split())
-    match = re.fullmatch(
-        r"([（(]\d{1,2}[)）][一-鿿]{1,5})([^一-鿿]{6,42})([,，][一-鿿]{1,4})([^一-鿿]{3,22})([一-鿿]{1,6}[.。？?]?)",
-        txt,
-    )
-    if not match:
+    txt = s["text"].strip()
+    matched = paired_clauses(txt)
+    if not matched:
         return
-    prefix, cond, link, goal, end = match.groups()
+    prefix, cond, link, goal, end = matched
+    if prefix.endswith((":", "：")):
+        return
     if (
         cond.count("=") < 2
         or not re.search("[a-zα-ω]", cond)
@@ -49,7 +77,7 @@ def split_powers(page, s, models):
     ):
         return
     r = fitz.Rect(s["box"])
-    if not 8 < r.height < 36 or r.width < 10 * r.height:
+    if not line_region(page, r) or r.width < 10 * r.height:
         return
     boxes = sorted(
         components(page, r + (-1, -r.height * 0.34, 1, 1)), key=lambda t: t.x0
@@ -139,8 +167,10 @@ def split_powers(page, s, models):
         return
     rhs += "^{" + exps[0][1] + "}"
     for raw, val in ((cond, lhs), (goal, rhs)):
-        # NFKC would introduce new digits for OCR unit ligatures such as ㎡.
-        digits = re.sub(r"\D", "", unicodedata.normalize("NFKC", raw.replace("㎡", "")))
+        # Compatibility unit glyphs are evidence for measurements, not powers.
+        if any(unicodedata.decomposition(c).startswith("<square>") for c in raw):
+            return
+        digits = re.sub(r"\D", "", unicodedata.normalize("NFKC", raw))
         if not digits or digits != re.sub(r"\D", "", val):
             return
     return [
@@ -155,17 +185,17 @@ def split_powers(page, s, models):
 def variable_powers(page, s, models):
     """Verify an exponent variable using both prose and multiple glyphs on this line."""
     match = re.fullmatch(
-        r"([（(]\d{1,2}[)）][一-鿿]{1,8}([a-z])[一-鿿]{2,9}[,，][一-鿿])"
+        r"([（(]\d{1,2}[)）][一-鿿]+([a-z])[一-鿿]+[,，][一-鿿])"
         r"([a-z][^一-鿿=]{1,6}=\d+)([,，][一-鿿])"
-        r"([（(][^一-鿿=]{5,48})([一-鿿]{1,4}[.。？?，,]?)",
-        "".join(s["text"].split()),
+        r"([（(][^一-鿿=]{5,48})([一-鿿]+[.。？?，,]?)",
+        s["text"].strip(),
     )
     if not match:
         return
     pre, variable, cond, link, goal, end = match.groups()
     r = fitz.Rect(s["box"])
     em = r.height
-    if not 8 < em < 36 or r.width < 12 * em:
+    if not line_region(page, r) or r.width < 12 * em:
         return
     ink = sorted(components(page, r + (-1, -em * 0.34, 1, 1)), key=lambda b: b.x0)
     # Anchor on a single equality sign surrounded by full-height CJK glyphs.
@@ -229,15 +259,15 @@ def variable_powers(page, s, models):
     val = decode_row(models, raster(page, extent(left), 5), "", 0, "", "")
     if not val or val[1] < 0.92:
         return
-    parts = re.fullmatch(r"([a-z])\^\{(\d)([1a-z])\}=(\d+)", val[0])
+    parts = re.fullmatch(r"([a-z])\^\{(\d)([a-z])\}=(\d+)", val[0])
     if (
         not parts
         or parts[1] != cond[0]
-        or parts[3] not in ("1", variable)
+        or parts[3] != variable
         or parts[4] != cond.split("=")[1]
     ):
         return
-    lhs = parts[1] + "^{" + parts[2] + variable + "}=" + parts[4]
+    lhs = val[0]
     return [
         dict(text=pre),
         dict(text=math_symbols(lhs), expr=lhs),
@@ -249,14 +279,14 @@ def variable_powers(page, s, models):
 
 def condition_pair(page, items, models):
     """Locate two givens and a following expression on a single Chinese prose line."""
-    text = "".join("".join(s["text"].split()) for s in items)
-    m = re.fullmatch(
-        r"([（(]\d{1,2}[)）][一-鿿]{1,5}[：:]?)([^一-鿿]{4,40})([,，][一-鿿])([^一-鿿]{3,30})([一-鿿]{1,5})",
-        text,
-    )
-    if not m:
+    text = "".join(s["text"] for s in items).strip()
+    matched = paired_clauses(text)
+    if not matched:
         return
-    pre, givens, link, target, end = m.groups()
+    pre, givens, link, target, end = matched
+    if len(link) != 2 or not end[-1].isalpha():
+        # This detector measures a single wide anchor glyph.
+        return
     if (
         givens.count("=") != 2
         or not re.search("[+-]", target)
@@ -265,7 +295,7 @@ def condition_pair(page, items, models):
         return
     r = fitz.Rect(union(items))
     em = r.height
-    if not 8 < em < 32 or not 11 * em < r.width < 41 * em:
+    if not line_region(page, r) or not 11 * em < r.width < 41 * em:
         return
     ink = sorted(
         components(page, r + (-0.5, -0.35 * em, 0.5, 0.35 * em)), key=lambda v: v.x0

@@ -5,6 +5,7 @@ import re
 import pymupdf as fitz
 
 from .inference import raster
+from .math_context import MARGIN, MAX_ASPECT, expand
 from .parse import rounded
 from .quality import math_symbols
 from .scan_math_regions import components
@@ -52,7 +53,7 @@ def check_fractions(page, spans, regions, models, issues):
         ):
             continue
         r = fitz.Rect(s["box"])
-        if not 8 < r.height < 50 or r.width > 460:
+        if r.is_empty or r.width / r.height > MAX_ASPECT:
             continue
         subs = list(FRACTION.finditer(expr))
         if not subs:
@@ -99,7 +100,7 @@ def check_fractions(page, spans, regions, models, issues):
                 if linear(d) != den or q < 0.93:
                     continue
                 t2, c2 = models.recognize(
-                    raster(page, (top + (-0.4, -0.4, 0.4, 0.4)) & page.rect, 5)
+                    raster(page, expand(top, top.height, MARGIN / 2) & page.rect, 5)
                 )
                 if linear(t2) != proposed or c2 < 0.90 or not plus_stroke(page, top):
                     issues.append(

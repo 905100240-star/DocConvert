@@ -143,7 +143,7 @@ def make_table(doc, widths, rows, border, margin=18):
     else:
         t = doc.add_table(rows=rows, cols=len(widths))
         for p in doc.paragraphs:
-            if not p.text:
+            if all(node.tag == qn("w:pPr") for node in p._p):
                 space(p, 1)
     t.autofit = False
     t.alignment = TA.CENTER
@@ -177,25 +177,27 @@ def render_table(doc, b, width, scale):
     heights = b["heights"]
     ratio = min(1, width / sum(widths))
     t = make_table(doc, [w * ratio for w in widths], len(heights), True)
-    t.rows[0]._tr.get_or_add_trPr().append(elem("w:tblHeader"))
+    if b.get("repeat_header"):
+        t.rows[0]._tr.get_or_add_trPr().append(elem("w:tblHeader"))
     for row, h in zip(t.rows, heights):
         row.height = Pt(max(6, h * scale * 0.95))
+    # Table.cell() rebuilds the complete logical grid on each lookup.
+    # Capture proxies before disjoint merges while all cells are unmerged.
+    grid = [row.cells for row in t.rows]
     for cell in b["cells"]:
         i, j = cell["r"], cell["c"]
-        c = t.cell(i, j)
+        c = grid[i][j]
         if cell["rs"] > 1 or cell["cs"] > 1:
-            c = c.merge(t.cell(i + cell["rs"] - 1, j + cell["cs"] - 1))
+            c = c.merge(grid[i + cell["rs"] - 1][j + cell["cs"] - 1])
         p = c.paragraphs[0]
         val = cell["text"]
         size = max(5, b["size"] * min(1, ratio) * scale - 0.4)
-        if len(widths) > 5:
-            size -= 0.35
-        space(p, size * 1.19, 0, "left" if len(val) > 19 or j == 0 else "center")
+        space(p, size * 1.19, 0, cell.get("align", "left"))
         if cell.get("expr"):
             equation(p, cell["expr"], size)
             p.paragraph_format.line_spacing = 1.0
         else:
-            font(p.add_run(val), size, i == 0)
+            font(p.add_run(val), size, cell.get("bold", False))
     return t
 
 
@@ -299,7 +301,7 @@ def emit(doc, src, b, width, scale, space_scale, gap, *, align_math=False):
         role = b.get("role", "body")
         size = b["size"] * scale
         if role == "heading":
-            p.style = "Heading 1" if size > 13 else "Heading 2"
+            p.style = "Heading 1" if b.get("heading_level", 2) == 1 else "Heading 2"
         if role == "caption":
             p.style = "Caption"
         leading = max(size * 1.08, b.get("leading", size * 1.27) * space_scale)
@@ -396,6 +398,15 @@ def emit(doc, src, b, width, scale, space_scale, gap, *, align_math=False):
                 p._p.append(display)
 
 
+def column_flow(ir, pg, c):
+    """Single authoritative output sequence for the compiler and its readback."""
+    if pg.get("aligned"):
+        return c["blocks"]
+    if pg.get("scan") and not ir.get("review") and ir.get("specialist_calls"):
+        return scan_neighbors(c["blocks"])
+    return group_neighbors(c["blocks"])
+
+
 def compile_doc(pdf, ir, path, scales=None):
     d = docx.Document()
     normal = d.styles["Normal"]
@@ -465,18 +476,7 @@ def compile_doc(pdf, ir, path, scales=None):
                     space(p, 1)
                     p.add_run().add_break(WD_BREAK.COLUMN)
                 last = None
-                scan_flow = (
-                    pg.get("scan")
-                    and not ir.get("review")
-                    and ir.get("specialist_calls")
-                )
-                flow = (
-                    c["blocks"]
-                    if pg.get("aligned")
-                    else scan_neighbors(c["blocks"])
-                    if scan_flow
-                    else group_neighbors(c["blocks"])
-                )
+                flow = column_flow(ir, pg, c)
                 practice = (
                     sum(b.get("method") == "exercise_row" for b in c["blocks"]) >= 2
                 )
@@ -586,21 +586,21 @@ def group_neighbors(blocks, aligned=False):
                 continue
         if a["kind"] == "table" and j + 1 < len(blocks):
             b = blocks[j + 1]
-            if (
-                b["kind"] == "table"
-                and a["box"][2] < b["box"][0]
-                and a["box"][3] > b["box"][1]
+            if b["kind"] == "table" and min(a["box"][3], b["box"][3]) > max(
+                a["box"][1], b["box"][1]
             ):
+                first, second = sorted((a, b), key=lambda item: item["box"][0])
+                x, y = first["box"], second["box"]
+                gap = (y[0] - x[2]) / 2
+                if gap <= 0:
+                    yield a
+                    j += 1
+                    continue
                 yield dict(
                     kind="panel",
-                    widths=[1, 1],
-                    rows=[[[a], [b]]],
-                    box=[
-                        a["box"][0],
-                        a["box"][1],
-                        b["box"][2],
-                        max(a["box"][3], b["box"][3]),
-                    ],
+                    widths=[x[2] - x[0] + gap, y[2] - y[0] + gap],
+                    rows=[[[first], [second]]],
+                    box=[x[0], min(x[1], y[1]), y[2], max(x[3], y[3])],
                 )
                 j += 2
                 continue

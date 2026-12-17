@@ -38,13 +38,13 @@ def bind_body(blocks, lookup, layout, width):
         ):
             continue
         dys = np.diff([sum(v["box"][1::2]) * 0.5 for v in seq])
-        if min(dys) < 9 or max(dys) > min(dys) * 1.33:
+        if min(dys) <= 0 or max(dys) > min(dys) * 1.33:
             continue
         pitch = median(dys.tolist())
         size = median(
             (v["box"][2] - v["box"][0]) / max(cells(v["text"]), 1) for v in seq
         )
-        if not 0.40 * pitch < size < 0.94 * pitch or not 7 < size < 26:
+        if not 0.40 * pitch < size < 0.94 * pitch:
             continue
         if any(
             abs(v["box"][0] - seq[1]["box"][0]) > size * 0.85 for v in seq[1:]
@@ -71,10 +71,7 @@ def bind_body(blocks, lookup, layout, width):
         if blocks.index(rows[-1]) - blocks.index(rows[0]) + 1 != len(rows):
             continue
         text = "".join(s["text"] for s in seq)
-        header = re.match(r"^[一二三四五六七八九十]+[、.．][^，。！？]{2,22}。", text)
         runs = [dict(text=text)]
-        if header:
-            runs = [dict(text=header[0], bold=True), dict(text=text[header.end() :])]
         first = rows[0]
         first.update(
             role="body",
@@ -95,8 +92,13 @@ def bind_body(blocks, lookup, layout, width):
         if b["kind"] != "p" or b.get("method") == "flow_body":
             continue
         r = b["box"]
-        if b["role"] == "heading" and r[1] < width * 0.42:
-            b.update(align="center", indent=0, leading=b["size"] * 1.5)
+        if b["role"] == "heading":
+            centered = abs((r[0] - left) - (right - r[2])) <= size
+            b.update(
+                align="center" if centered else "left",
+                indent=0 if centered else max(0, r[0] - left),
+                leading=b["size"] * 1.5,
+            )
         else:
             b.update(
                 size=size,
@@ -110,82 +112,71 @@ def bind_body(blocks, lookup, layout, width):
 
 
 def tint(page, b):
+    """Transfer only a consistent foreground or background hue. Ignore fringes."""
     if len(b["runs"]) != 1:
         return
-    s = b["runs"][0]
-    text = s["text"]
-    if s.get("expr") or not 5 <= len(text) <= 55 or cells(text) < len(text) * 0.85:
+    run = b["runs"][0]
+    if run.get("expr") or not run.get("text", "").strip():
         return
     r = b["box"]
+    if page is not None and (
+        r[2] <= r[0] or r[3] <= r[1] or (r[2] - r[0]) * (r[3] - r[1]) * 9 > 4_000_000
+    ):
+        return
     im = raster(page, r, 3)
-    if min(im.shape[:2]) < 10:
+    if min(im.shape[:2]) < 3:
         return
-    red, green, blue = im.astype(np.int16).transpose(2, 0, 1)
-    redink = (red > 130) & (red - green > 65) & (red - blue > 55)
-    yellow = (red > 200) & (green > 190) & (blue < 110)
-    cyan = (green > 185) & (blue > 175) & (red < 80)
-    # Subpixel fringes on black strokes can be pure red for a pixel or two.
-    solid = cv2.erode(redink.astype("uint8"), np.ones((3, 3), "uint8"))
-    if max(solid.mean(), yellow.mean(), cyan.mean()) < 0.025:
+    # Saturation excludes neutral paper, pale shadows and black strokes.
+    # Erode single-pixel colour fringes introduced by antialiasing.
+    hsv = cv2.cvtColor(im, cv2.COLOR_RGB2HSV)
+    mask = ((hsv[:, :, 1] > 255 * 0.4) & (hsv[:, :, 2] > 255 * 0.22)).astype(np.uint8)
+    solid = cv2.erode(mask, np.ones((3, 3), np.uint8))
+    if solid.mean() < 0.02:
         return
-    values = []
-    n = cells(text)
-    cur = 0
-    for c in text:
-        end = cur + cells(c)
-        a, u = round(cur / n * im.shape[1]), round(end / n * im.shape[1])
-        cur = end
-        if u <= a:
+    # Background tints require broad coverage. For ink, reject mixed hues
+    # and partial highlights rather than colouring an arbitrary text range.
+    pixels = im[solid.astype(bool)]
+    colour = np.median(pixels, axis=0).astype(int)
+    if (np.abs(pixels - colour).max(axis=1) < 40).mean() < 0.75:
+        return
+    occupied = solid.any(axis=0)
+    if not all(part.any() for part in np.array_split(occupied, 4)):
+        return
+    value = int(colour[0] * 65536 + colour[1] * 256 + colour[2])
+    if solid.mean() > 0.5:
+        run["shade"] = f"{value:06X}"
+    elif solid.mean() < 0.35 and not run.get("color"):
+        run["color"] = value
+    else:
+        return
+    if b["role"] == "heading" and not run.get("shade") and page is not None:
+        floor = min(r[3] + b["size"], page.rect.height)
+        if floor <= r[3]:
             return
-        col = 0xD50C24 if solid[:, a:u].mean() > 0.028 else 0
-        bg = (
-            "FFFF00"
-            if yellow[:, a:u].mean() > 0.45
-            else "00FFFF"
-            if cyan[:, a:u].mean() > 0.45
-            else None
-        )
-        if values and values[-1]["color"] == col and values[-1]["shade"] == bg:
-            values[-1]["text"] += c
-        else:
-            values.append(dict(s, text=c, color=col, shade=bg))
-    if len(values) > 8:
-        return
-    b["runs"] = values
-    b["align"] = "center"
-    b["indent"] = 0
-    if b["role"] == "heading":
-        b.update(size=min(b["size"] * 1.10, (r[2] - r[0]) / n), leading=b["size"] * 1.6)
-        if redink.mean() > 0.05 and r[1] < 0.18 * page.rect.height:
-            clip = [
-                0,
-                r[3],
-                page.rect.width,
-                min(r[3] + b["size"] * 0.76, page.rect.height),
-            ]
-            red, green, blue = raster(page, clip, 2).astype(np.int16).transpose(2, 0, 1)
-            if ((red - green > 70) & (red - blue > 50)).any(0).mean() > 0.48:
-                b["rule"] = "CE1234"
-                b["tracking"] = max(0, min(6, (r[2] - r[0]) / n - b["size"]))
+        clip = [0, r[3], page.rect.width, floor]
+        strip = raster(page, clip, 2).astype(np.int16)
+        similar = np.abs(strip - colour).max(axis=2) < 48
+        if similar.mean(axis=1).max() > 0.5:
+            b["rule"] = f"{value:06X}"
 
 
 def form_lines(page, b, lookup):
     if not 2 <= len(b["ids"]) <= 6:
         return
     spans = [lookup[s] for s in b["ids"]]
-    if not all(re.fullmatch(r"[一-鿿]{1,6}[：:]", s["text"]) for s in spans):
+    if not all(re.fullmatch(r"[^\W\d_]+[：:]", s["text"]) for s in spans):
         return
     r = b["box"]
-    parts = components(page, [r[0], r[1], page.rect.width, r[3] + 4], 3)
+    parts = components(page, [r[0], r[1], page.rect.width, r[3] + b["size"] * 0.4], 3)
     runs = []
     for s in spans:
         x, y, u, v = s["box"]
         lines = [
             a
             for a in parts
-            if u - 1 < a.x0 < u + b["size"] * 1.35
+            if u - b["size"] * 0.1 < a.x0 < u + b["size"] * 1.35
             and a.width > 2.3 * b["size"]
-            and a.height < 1.8
+            and a.height < b["size"] * 0.18
             and abs(a.y1 - v) < b["size"] * 0.45
         ]
         if len(lines) != 1:
@@ -212,7 +203,10 @@ def style_scan(page, sections, spans, layout, issues):
     lookup = {s["id"]: s for s in spans}
     margin = None
     if blocks and all(
-        b["kind"] == "p" and not any(r.get("expr") for r in b["runs"]) for b in blocks
+        b["kind"] == "p"
+        and not b.get("method")
+        and not any(r.get("expr") for r in b["runs"])
+        for b in blocks
     ):
         margin = bind_body(blocks, lookup, layout, page.rect.width)
         if margin:
@@ -221,9 +215,14 @@ def style_scan(page, sections, spans, layout, issues):
     for b in blocks:
         if (
             b["kind"] == "p"
-            and b["box"][1] < 0.22 * page.rect.height
+            and b.get("method") != "vertical_fallback"
             and b.get("lines") == 1
         ):
-            tint(page, b)
+            if (
+                b.get("role") == "heading"
+                or b.get("size", 0) > 0
+                and b["box"][2] - b["box"][0] >= 0.4 * page.rect.width
+            ):
+                tint(page, b)
             form_lines(page, b, lookup)
     return margin

@@ -201,8 +201,8 @@ def diagram_rows(page, layout, spans, figs, models, issues, em):
 
 
 def option_panels(page, spans, claimed, objects, issues, em, para):
-    """Resolve A–D multi-line choices by column, retaining every original run."""
-    labels = re.compile(r"(?<![A-Za-z])([A-H])[.．、]")
+    """Recover consecutive alphabetic labels and aligned continuation rows."""
+    labels = re.compile(r"(?<![A-Za-z])([^\W\d_])[.．、]")
     for d in page:
         if d["type"] != "text" or d["score"] < 0.60:
             continue
@@ -225,27 +225,45 @@ def option_panels(page, spans, claimed, objects, issues, em, para):
                     end = cuts[i + 1] if i + 1 < len(cuts) else len(s["text"])
                     head.append((s, s["text"][start:end]))
             count = len(head)
-            if not 3 <= count <= 6 or [t[0] for _, t in head] != list("ABCDEF"[:count]):
+            tokens = [unicodedata.normalize("NFKC", t[:2]) for _, t in head]
+            if count < 2 or any(
+                len(t) != 2 or not t[0].isalpha() or t[0].lower() == t[0].upper()
+                for t in tokens
+            ):
                 continue
-            tail = rows[idx + 1 : idx + 3]
-            allitems = line + tail[0] + tail[1]
+            if any(
+                ord(b[0]) != ord(a[0]) + 1 or b[1] != a[1]
+                for a, b in zip(tokens, tokens[1:])
+            ):
+                continue
+            # At least two continuations are needed to corroborate the same
+            # left anchors. Do not force a fixed number of lines per option.
+            tail = []
+            previous = line
+            for row in rows[idx + 1 :]:
+                dy = median(s["y"] for s in row) - median(s["y"] for s in previous)
+                if (
+                    len(row) != count
+                    or not 0.65 * em < dy < 1.95 * em
+                    or any(labels.search(s["text"]) for s in row)
+                ):
+                    break
+                if tail and any(
+                    abs(a["box"][0] - b["box"][0]) > em * 1.2
+                    for a, b in zip(tail[0], row)
+                ):
+                    break
+                tail.append(row)
+                previous = row
+            if len(tail) < 2:
+                continue
+            allitems = line + [s for row in tail for s in row]
             if {s["id"] for s, t in head} != {s["id"] for s in line} or any(
-                s["id"] in claimed or s["source"] != "ocr" or s.get("expr")
+                s["id"] in claimed
+                or s["source"] != "ocr"
+                or s.get("expr")
+                or s.get("parts")
                 for s in allitems
-            ):
-                continue
-            if any(
-                len(row) != count or any(labels.search(s["text"]) for s in row)
-                for row in tail
-            ):
-                continue
-            if any(abs(a["box"][0] - b["box"][0]) > em * 1.2 for a, b in zip(*tail)):
-                continue
-            if any(
-                not 0.65 * em
-                < median(s["y"] for s in b) - median(s["y"] for s in a)
-                < 1.95 * em
-                for a, b in zip([line, tail[0]], tail)
             ):
                 continue
             x = [s["box"][0] for s in tail[0]]
@@ -265,7 +283,6 @@ def option_panels(page, spans, claimed, objects, issues, em, para):
                 continue
             cells = []
             for i, (s, txt) in enumerate(head):
-                a, b = tail[0][i], tail[1][i]
                 start = max(s["box"][0], x[i] - em * 1.4)
                 end = min(s["box"][2], x[i + 1] - em if i + 1 < count else box[2])
                 if end <= start:
@@ -276,14 +293,20 @@ def option_panels(page, spans, claimed, objects, issues, em, para):
                         id=s["id"] + f".part{i}", initial=[s], method="option_split"
                     )
                 blocks = [
-                    para([[j]], box[2] - box[0], j["box"][0], em) for j in (first, a, b)
+                    para([[j]], box[2] - box[0], j["box"][0], em)
+                    for j in [first] + [row[i] for row in tail]
                 ]
                 for block in blocks:
                     block.update(
                         align="left",
                         indent=0,
-                        size=min(em * 0.86, block["size"]),
-                        leading=em * 1.05,
+                        size=min(em, block["size"]),
+                        leading=median(
+                            b["y"] - a["y"]
+                            for a, b in zip(
+                                [row[i] for row in tail], [row[i] for row in tail[1:]]
+                            )
+                        ),
                     )
                 cells.append((first, blocks))
             if len(cells) != count:
@@ -295,10 +318,9 @@ def option_panels(page, spans, claimed, objects, issues, em, para):
                 sid for _, blocks in cells for block in blocks for sid in block["ids"]
             ]
             claimed.update(ids)
-            widths = [
-                max([b["box"][2] - b["box"][0] for b in blocks] + [em * 7])
-                for _, blocks in cells
-            ]
+            # Infer widths from source gutters, including the ragged last cell.
+            edges = [box[0]] + x[1:] + [box[2]]
+            widths = [b - a for a, b in zip(edges, edges[1:])]
             objects.append(
                 dict(
                     kind="panel",

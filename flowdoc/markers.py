@@ -176,13 +176,26 @@ def recover_text_markers(page, spans, layout, models, issues):
             ),
         )
         issues.append(dict(page=page.number + 1, code="answer_ring", box=rounded(rect)))
-    # Small parenthesized markers can be read as a single capital letter.
+    # Candidate marks must have actual bracket or glyph evidence.
     for s in spans[:]:
-        if s.get("expr") or s.get("method") == "prose_slots" or s["source"] != "ocr":
+        if (
+            s not in spans
+            or s.get("expr")
+            or s.get("method") == "prose_slots"
+            or s["source"] != "ocr"
+        ):
             continue
         end = re.search(r"[（(]\s*([）)]?)$", s["text"])
-        if not end and not (
-            re.search("[一-鿿]", s["text"]) and re.search("[的是]$", s["text"])
+        # A nearby parenthesis can be a detached part of the same mark.
+        # A prose suffix, in any language, is not evidence of a missing slot.
+        if not end and not any(
+            v is not s
+            and v["source"] == "ocr"
+            and not v.get("expr")
+            and v["text"].strip() in ("(", ")", "（", "）", "▲")
+            and 0 <= v["box"][0] - s["box"][2] <= 2 * em
+            and abs(v["box"][1] - s["box"][1]) < em / 2
+            for v in spans
         ):
             continue
         x, y, u, v = s["box"]
@@ -208,7 +221,9 @@ def recover_text_markers(page, spans, layout, models, issues):
                 continue
             attached = [v for v in spans if v is not s and inside(v, rect)]
             if any(
-                v.get("expr") or v["text"] not in ("C", "(", ")", "（", "）")
+                v.get("expr")
+                or v["source"] != "ocr"
+                or v["text"].strip() not in ("▲", "(", ")", "（", "）")
                 for v in attached
             ):
                 continue
@@ -218,7 +233,8 @@ def recover_text_markers(page, spans, layout, models, issues):
             for a in attached:
                 spans.remove(a)
             s.update(
-                text=(s["text"][: end.start()] if end else s["text"]) + "（▲）",
+                text=(s["text"][: end.start()] if end else s["text"])
+                + ("(▲)" if end and end[0].startswith("(") else "（▲）"),
                 method="triangle_marker",
                 initial=[dict(s)] + attached,
                 box=rounded(fitz.Rect(s["box"]) | rect),

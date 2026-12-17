@@ -12,6 +12,7 @@ from .algebra_regions import algebra_regions
 from .answers import recover_answers
 from .coverage import audit_page
 from .detector6 import detect, supplement
+from .evidence import checkpoint, observe
 from .fraction_check import check_fractions
 from .inference import ROOT, Specialists
 from .inline import recover_inline
@@ -85,10 +86,14 @@ def build(
         spans, images, scan = extract(
             p, ocr, issues, layout, rescue if has_det6 else None
         )
+        trace = None
         if models and any(s["source"] == "ocr" for s in spans):
-            text_pass(p, layout, spans, models)
+            raw = observe(spans)
+            trace = dict(extracted=raw, current=raw, changes=[])
+            text_pass(p, layout, spans, models, issues)
             if scan:
                 signed_decimals(p, spans, models, issues)
+                checkpoint(trace, "text", spans)
                 margin_pass(p, layout, spans, models, issues)
                 recover_answers(p, layout, spans, models, issues)
                 recover_text_markers(p, spans, layout, models, issues)
@@ -99,6 +104,7 @@ def build(
                 recover_powers(p, spans, models, issues)
                 verify_expressions(p, spans, layout, models, issues)
                 audit_page(p, spans, layout, models, issues)
+                checkpoint(trace, "region_models", spans)
                 if has_det6:
                     if regions is None:
                         regions = detect(p, models)
@@ -108,10 +114,15 @@ def build(
                     supplement(p, spans, layout, models, issues, regions)
                 else:
                     issues.append(dict(code="detector_missing", page=i + 1))
+                checkpoint(trace, "detection", spans)
                 if extra is not None:
                     recover_unirec(p, spans, layout, extra, models, issues)
+                    checkpoint(trace, "unirec", spans)
                     if advisor is not None:
                         advisor.apply(p, spans, layout, models, extra, issues)
+                        checkpoint(trace, "paddle_vl", spans)
+            else:
+                checkpoint(trace, "text", spans)
         ph = {**hints.get("defaults", {}), **hints.get("pages", {}).get(str(i + 1), {})}
         if "review_columns" in ph:
             if not scan:
@@ -119,6 +130,10 @@ def build(
             page = reviewed_scan(p, spans, ph)
         else:
             page = plan(p, spans, images, scan, ph, issues, layout, models)
+        if trace is not None:
+            checkpoint(trace, "layout", spans)
+            trace.pop("current")
+            page["evidence"] = trace
         page["layout"] = layout
         if regions is not None:
             page["det6_regions"] = len(regions)

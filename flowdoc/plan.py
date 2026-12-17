@@ -23,6 +23,7 @@ from .rescan import scan_columns
 from .scan_details import diagram_rows, labelled_rows, option_panels, repair_ratio_bars
 from .scan_regions import bind_choices, missed_diagrams, numeric_axes
 from .scan_style import style_scan
+from .semantic import LABEL
 
 
 def mode(values, default):
@@ -48,16 +49,10 @@ def para(rows, width, left, body_size):
     )
     ocr = any(s["source"] == "ocr" for row in rows for s in row)
     heading = len(rows) == 1 and (
-        size > body_size * (1.45 if ocr else 1.09)
-        or ratio > 0.7
-        or bool(re.match(r"^[一二三四五六七八九十]\s+[\u4e00-\u9fff]{2,14}$", first))
+        size > body_size * (1.45 if ocr else 1.09) or ratio > 0.7
     )
-    caption = bool(
-        re.match(
-            r"^(?:图[一二三四五六七八九十\d]|表\s*\d|(?:Figure|Table)\s*\d)", first
-        )
-    )
-    kind = "caption" if caption else ("heading" if heading else "body")
+    # Captions require the detector's region evidence, not the first words.
+    kind = "heading" if heading else "body"
     runs = []
     for i, row in enumerate(rows):
         y = median(
@@ -88,11 +83,7 @@ def para(rows, width, left, body_size):
                     and not t.startswith(" ")
                     and not runs[-1]["text"].endswith(" ")
                 ):
-                    t = (
-                        "　　"
-                        if ocr and gap > size * 4 and re.match(r"[A-H][.．]", t)
-                        else " "
-                    ) + t
+                    t = ("　　" if ocr and gap > size * 4 else " ") + t
             elif runs:
                 a = runs[-1]["text"]
                 if (
@@ -154,7 +145,8 @@ def para(rows, width, left, body_size):
         box=box,
         role=kind,
         size=size,
-        bold=heading and not caption,
+        bold=heading,
+        heading_level=1 if size >= body_size * 1.4 else 2,
         indent=round(indent, 2),
         align="center" if center else "justify" if len(rows) > 1 else "left",
         leading=round(min(max(leading, size * 1.12), size * 1.72), 2),
@@ -182,15 +174,10 @@ def paragraphs(spans, width, body):
             size = max(s["size"] for s in row)
             dy = median(s["y"] for s in row) - median(s["y"] for s in prev)
             x = box[0] - left
-            first = bool(
-                re.match(
-                    r"^(?:\[\d+\]|［\d+］|[0-9]+\.(?!\d)|[0-9]+[、)]|[A-D][.、]|[一二三四五六七八九十]+[、 ]|图[一二三四五六七八九十]|关键词|摘要|Keywords|Abstract|(?:Figure|Table)\s*\d)",
-                    text,
-                )
-            )
+            first = bool(LABEL.match(text))
             new = (
                 dy > max(old, size) * 1.87
-                or abs(size - old) > max(0.6, 0.08 * body)
+                or abs(size - old) > 0.08 * body
                 or first
                 or pre[2] < left + width * 0.80
                 or (
@@ -218,56 +205,80 @@ def automatic_bands(spans, objects, w, h, scan):
     ]
     if not boxes:
         return [[h, [w]]]
-    if scan and len({s["id"].split(".")[0] for s in spans if ":ocr" in s["id"]}) == 2:
-        return [[h, [w / 2, w]]]
-    candidates = []
-    for n in (2, 3):
-        cuts = []
-        for i in range(1, n):
-            mid = w * i / n
-
-            def cost(x):
-                return (
-                    sum(b[3] - b[1] for b in boxes if b[0] - 3 < x < b[2] + 3)
-                    + abs(x - mid) * 0.7
-                )
-
-            cut = min(range(round(mid - 0.08 * w), round(mid + 0.08 * w) + 1), key=cost)
-            cuts.append(cut)
-        groups = [[] for _ in range(n)]
-        wide = []
-        for b in boxes:
-            if any(b[0] + 1 < x < b[2] - 1 for x in cuts):
-                wide.append(b)
-            else:
-                groups[sum(b[0] > x for x in cuts)].append(b)
-        heights = [sum(b[3] - b[1] for b in g) for g in groups]
-        # Avoid treating justified prose split into word spans as columns.
-        total = sum(heights)
-        if min(heights) < h * 0.27 or min(heights) < max(heights) * 0.22:
-            continue
-        cost = sum(b[3] - b[1] for b in wide)
-        gaps = sum(sum(1 for b in boxes if b[0] - 4 < x < b[2] + 4) for x in cuts)
-        if cost > total * 0.44 or gaps > len(boxes) * 0.2:
-            continue
-        candidates.append((gaps / len(boxes) + cost / total - 0.025 * n, cuts, wide))
-    if not candidates:
+    # OCR tiles are an inference detail. A tile boundary does not prove
+    # that the page has two columns. Measure actual crossing spans below.
+    em = median(
+        [s["size"] for s in spans if s.get("size", 0) > 0]
+        or [b[3] - b[1] for b in boxes]
+    )
+    if em <= 0 or w <= 0:
         return [[h, [w]]]
-    _, cuts, wide = min(candidates)
+    # Project ink onto x. Only extended, nearly empty strips *between*
+    # columns with sustained, simultaneous vertical support can be gutters.
+    # Discrete edge events keep the search independent of PDF resolution.
+    events = Counter()
+    for x, y, u, v in boxes:
+        events[x] += v - y
+        events[u] -= v - y
+    strips = []
+    active = 0
+    edges = sorted(events)
+    for a, b in zip(edges, edges[1:]):
+        active += events[a]
+        if active > h * 0.14:
+            continue
+        if strips and strips[-1][1] == a:
+            strips[-1][1] = b
+        else:
+            strips.append([a, b])
+    cuts = []
+    for a, b in strips:
+        if a == edges[0] or b == edges[-1] or b - a < 0.8 * em:
+            continue
+        x = (a + b) / 2
+        if min(x, w - x) < 4 * em:
+            continue
+        cuts.append(x)
+    if not cuts or any(v - u < 4 * em for u, v in zip(cuts, cuts[1:])):
+        return [[h, [w]]]
+    groups = [[] for _ in range(len(cuts) + 1)]
+    wide = []
+    for b in boxes:
+        if any(b[0] < x < b[2] for x in cuts):
+            wide.append(b)
+        else:
+            groups[sum(b[0] >= x for x in cuts)].append(b)
+    if any(not group for group in groups):
+        return [[h, [w]]]
+
+    def coverage(group):
+        total = end = 0
+        for b in sorted(group, key=lambda box: box[1]):
+            total += max(0, b[3] - max(end, b[1]))
+            end = max(end, b[3])
+        return total
+
+    heights = [coverage(group) for group in groups]
+    if min(heights) < h * 0.25 or coverage(wide) > min(heights) * 0.60:
+        return [[h, [w]]]
+    for a, b in zip(groups, groups[1:]):
+        shared = coverage(a) + coverage(b) - coverage(a + b)
+        if shared < min(coverage(a), coverage(b)) * 0.3:
+            return [[h, [w]]]
     runs = []
     for b in sorted(wide, key=lambda a: a[1]):
-        if runs and b[1] < runs[-1][1] + 24:
+        if runs and b[1] < runs[-1][1] + 2 * em:
             runs[-1][1] = max(b[3], runs[-1][1])
         else:
             runs.append([b[1], b[3]])
     result = []
     y = 0
     for top, bottom in runs:
-        if top - y > 85 and any(y < (b[1] + b[3]) / 2 < top for b in boxes):
-            result.append([top - 1, cuts + [w]])
-        y = bottom + 1
+        if top - y > 2 * em and any(y < (b[1] + b[3]) / 2 < top for b in boxes):
+            result.append([top, cuts + [w]])
+        y = min(h, bottom)
         result.append([y, [w]])
-    if h - y > 50:
+    if h - y > 2 * em or not result:
         result.append([h, cuts + [w]])
     result[-1][0] = h
     return result
@@ -297,10 +308,100 @@ def pictures(page, images, spans, tables, issues):
     return result
 
 
+def table_styles(tables, spans):
+    """Use text insets and font evidence, never row or column index as emphasis."""
+    lookup = {s["id"]: s for s in spans}
+    for table in tables:
+        edges = [table["box"][0]]
+        for width in table["widths"]:
+            edges.append(edges[-1] + width)
+        for cell in table["cells"]:
+            items = [lookup[k] for k in cell["ids"] if k in lookup]
+            if not items:
+                continue
+            cell["bold"] = all(s.get("bold", False) for s in items)
+            if cell.get("align"):
+                continue
+            # A cell re-read may return a full-cell box. Use the original
+            # token boxes for the alignment when they remain available.
+            ink = []
+            for item in items:
+                initial = item.get("initial")
+                if (
+                    initial
+                    and isinstance(initial, list)
+                    and all(isinstance(t, dict) and t.get("box") for t in initial)
+                ):
+                    ink.extend(initial)
+                else:
+                    ink.append(item)
+            x, _, u, _ = union(ink)
+            j = cell["c"]
+            left = x - edges[j]
+            right = edges[j + cell["cs"]] - u
+            tolerance = table["size"] * 0.45
+            if min(left, right) < -tolerance:
+                continue
+            if abs(left - right) <= tolerance:
+                if min(left, right) > tolerance:
+                    cell["align"] = "center"
+            else:
+                cell["align"] = "left" if left < right else "right"
+
+
+def vertical_tracks(spans):
+    """Keep fragments of a single vertical line together in source order."""
+    tracks = []
+    for s in spans:
+        if not s["vertical"]:
+            continue
+        a, b, c, d = s["box"]
+        for track in tracks:
+            x, _, u, _ = track[0]["box"]
+            if min(u, c) - max(x, a) > 0.5 * min(u - x, c - a):
+                track.append(s)
+                break
+        else:
+            tracks.append([s])
+    return tracks
+
+
+def marginal_track(track, horizontal, width, height):
+    """A narrow side note must be completely outside the horizontal text flow."""
+    if not horizontal:
+        return False
+    a, b, c, d = union(track)
+    em = median(s["size"] for s in horizontal)
+    if (
+        not em
+        or min(a, width - c) > width * 0.15
+        or d - b >= height * 0.6
+        or c - a > em * 2
+        or median(s["size"] for s in track) > em
+    ):
+        return False
+    peers = [s for s in horizontal if s["box"][1] < d and s["box"][3] > b]
+    if len(peers) < 3:
+        return False
+    left, _, right, _ = union(peers)
+    if right - left <= width * 0.4 or (c >= left and a <= right):
+        return False
+    # All rows must clear the track, but a single hanging indent should
+    # not turn a gutter into a body block. Measure the typical row edge.
+    rows = row_groups(peers)
+    if len(rows) < 3:
+        return False
+    clearances = [
+        row[0]["box"][0] - c if c < left else a - max(s["box"][2] for s in row)
+        for row in rows
+    ]
+    return median(clearances) > em
+
+
 def plan(page, spans, images, scan, hints, issues, layout=(), models=None):
     w, h = page.rect.width, page.rect.height
     body = mode(
-        [round(s["size"] * 2) / 2 for s in spans for _ in s["text"] if s["size"] > 6],
+        [round(s["size"] * 2) / 2 for s in spans for _ in s["text"] if s["size"] > 0],
         10,
     )
     figs = hints.get("figures", [])
@@ -311,6 +412,8 @@ def plan(page, spans, images, scan, hints, issues, layout=(), models=None):
         model_tables(page, layout, spans, tabs, figs, models, issues)
     if layout:
         more_tables(page, layout, spans, tabs, figs, issues)
+    if tabs and not hints:
+        table_styles(tabs, spans)
     confirmed = []
     if models and scan:
         protected = (
@@ -390,7 +493,7 @@ def plan(page, spans, images, scan, hints, issues, layout=(), models=None):
     foot = [
         s
         for s in rest
-        if s["vertical"]
+        if (hints and s["vertical"])
         or s["box"][2] < side[0]
         or s["box"][0] > side[1]
         or any(inside(s, r) for r in footboxes)
@@ -404,21 +507,37 @@ def plan(page, spans, images, scan, hints, issues, layout=(), models=None):
                 for r in footboxes
             )
         )
-        or (s["box"][1] > h * 0.92 and s["text"].strip().isdigit())
     ]
-    if (
-        scan
-        and models
-        and any(not s["vertical"] and s["box"][1] > h * 0.9 for s in foot)
-    ):
-        for s in rest:
-            if s in foot or s["box"][1] < h * 0.9:
-                continue
-            if re.search(r"第\s*\d+\s*页", s["text"]) and any(
-                abs(s["y"] - f["y"]) < s["size"] * 0.5 for f in foot
-            ):
-                foot.append(s)
+    # An orientation is not a page role. Only detector evidence or explicit
+    # review hints justify moving a side note into the footer.
     rest = [s for s in rest if s not in foot]
+    if not hints:
+        # Marginalia need independent lateral separation; a vertical
+        # direction by itself never establishes a page role.
+        tracks = vertical_tracks(rest)
+        if tracks:
+            rest = [s for s in rest if not s["vertical"]]
+            for group in tracks:
+                if marginal_track(group, rest, w, h):
+                    foot.extend(group)
+                    issues.append(
+                        dict(code="margin_note", page=page.number + 1, box=union(group))
+                    )
+                    continue
+                block = para([group], w, group[0]["box"][0], body)
+                block.update(
+                    method="vertical_fallback",
+                    role="body",
+                    bold=all(s.get("bold") for s in group),
+                )
+                objects.append(block)
+                issues.append(
+                    dict(
+                        code="vertical_flow_review",
+                        page=page.number + 1,
+                        count=len(group),
+                    )
+                )
     left, top, right, bottom = hints.get(
         "margins", [w * 0.075, h * 0.065, w * 0.075, h * 0.06]
     )
@@ -433,12 +552,28 @@ def plan(page, spans, images, scan, hints, issues, layout=(), models=None):
     bands = hints.get("bands")
     if models and scan:
         bands = scan_columns(layout, w, h)
+        # Full-page cuts must not sever a spanning title, table or image.
+        if bands and any(
+            item["box"][0] + body * 0.25 < cut < item["box"][2] - body * 0.25
+            for _, cuts, *_ in bands
+            for cut in cuts[:-1]
+            for item in rest + objects
+        ):
+            bands = None
     if not bands and layout and not scan:
         bands = layout_bands(layout, objects, w, h, left, right, gap)
     if not bands:
         bands = automatic_bands(rest, objects, w, h, scan)
     prev = 0
     for end, columns, *extra in bands:
+        if not hints and not extra and len(columns) > 1:
+            # Carry measured unequal column widths through to Word.
+            edges = [left - gap / 2] + columns[:-1] + [w - right + gap / 2]
+            widths = [v - u - gap for u, v in zip(edges, edges[1:])]
+            if min(widths) > body * 2:
+                extra = [widths]
+            elif min(widths) <= 0:
+                columns = [w]
         start = 0
         cells = []
         for i, cut in enumerate(columns):
@@ -457,6 +592,10 @@ def plan(page, spans, images, scan, hints, issues, layout=(), models=None):
             )
             if models and scan:
                 labelled_rows(col, queue, width, body, para)
+                if any(v.get("math_evidence") for v in col):
+                    from .vl_math import align_partners
+
+                    align_partners(col, queue)
                 for n in sorted(
                     {v["exercise_row"] for v in col if "exercise_row" in v}
                 ):
@@ -510,11 +649,7 @@ def plan(page, spans, images, scan, hints, issues, layout=(), models=None):
                             block.update(role="heading", bold=True)
                         if d["type"] == "figure_title":
                             block.update(role="caption")
-            if (
-                hints.get("center_bands") and len(sections) in hints["center_bands"]
-            ) or (
-                not hints and prev < h * 0.25 and end < h * 0.36 and len(columns) == 3
-            ):
+            if len(sections) in hints.get("center_bands", ()):
                 for obj in blocks:
                     if obj["kind"] == "p":
                         obj.update(
@@ -529,7 +664,13 @@ def plan(page, spans, images, scan, hints, issues, layout=(), models=None):
         margin = style_scan(page, sections, spans, layout, issues)
         if margin:
             left, right = [max(6, value) for value in margin]
-    footer = "   ".join(linestring([s]) for s in foot if s["text"].strip())
+    footer_parts = [
+        linestring([s]) for s in foot if s["text"].strip() and not s.get("vertical")
+    ]
+    footer_parts.extend(
+        "".join(linestring([s]) for s in group) for group in vertical_tracks(foot)
+    )
+    footer = "   ".join(footer_parts)
     header = "\n".join(linestring(row) for row in row_groups(head))
     if header:
         top = max(top, 15 + 10 * len(header.splitlines()))

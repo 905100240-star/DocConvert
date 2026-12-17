@@ -45,10 +45,14 @@ def column_geometry(pg, band):
                 if v["box"][1] < h * 0.92
                 and (v["kind"] != "p" or len(content(v).strip()) >= 2)
             ]
+            # Even a column containing only short labels needs a left
+            # origin. In that case keep the planner's widths for all columns.
             if not main:
-                return
+                break
             areas.append(bounds(main))
-        if all(y - x > c["width"] * 0.57 for (x, y), c in zip(areas, cols)):
+        if len(areas) == len(cols) and all(
+            y - x > c["width"] * 0.57 for (x, y), c in zip(areas, cols)
+        ):
             origins = [max(6, x - 1.5) for x, y in areas]
             last = min(w - 6, areas[-1][1] + 3)
             gap = max(
@@ -111,7 +115,7 @@ def split_line(b, lookup, em, width):
             continue
         prev = groups[-1][-1]
         space = s["box"][0] - prev["box"][2]
-        new_label = re.match(r"^(?:[A-Ha-h][.．、]|[(（]\d+[)）])", s["text"].lstrip())
+        new_label = re.match(r"^(?:[^\W\d_][.．、]|[(（]\d+[)）])", s["text"].lstrip())
         if (
             space > em * 1.5
             or (new_label and space > em * 0.16)
@@ -136,7 +140,8 @@ def split_line(b, lookup, em, width):
         # available cells are narrower than a readable formula.
         for p, q in zip(cells, cells[1:]):
             need = sum(
-                6.75
+                0.67
+                * em
                 * len(
                     re.sub(
                         r"\[([^/]+)/([^]]+)\]",
@@ -169,15 +174,21 @@ def split_line(b, lookup, em, width):
         b["runs"].extend(part["runs"])
     # Joined OCR boxes sometimes contain the final two short options. Infer
     # only their tab position from the measured pitch, never the option text.
-    if len(starts) >= 3 and all(re.match(r"^[A-H][.．:、]", content(p)) for p in cells):
+    if len(starts) >= 3 and all(
+        re.match(r"^[^\W\d_][.．:、]", content(p)) for p in cells
+    ):
         pitch = median(v - u for u, v in zip(starts, starts[1:]))
         tail = cells[-1]["runs"]
         if len(tail) == 1 and all(
             abs(v - u - pitch) < em for u, v in zip(starts, starts[1:])
         ):
-            match = re.search(r"([A-H])[.．:、]", tail[0]["text"][1:])
+            match = re.search(r"([^\W\d_])[.．:、]", tail[0]["text"][1:])
             if (
                 match
+                and all(
+                    ord(content(b)[0]) == ord(content(a)[0]) + 1
+                    for a, b in zip(cells, cells[1:])
+                )
                 and ord(match[1]) == ord(tail[0]["text"][0]) + 1
                 and starts[-1] + pitch < starts[0] + width - 2 * em
             ):
@@ -190,7 +201,7 @@ def split_line(b, lookup, em, width):
     return b
 
 
-def line_style(b, left, width, em, scale, practice=False):
+def line_style(b, left, width, em, scale):
     x, y, u, v = b["box"]
     if b.get("method") == "flow_body":
         return
@@ -214,20 +225,17 @@ def line_style(b, left, width, em, scale, practice=False):
     if label:
         b.update(align="left", indent=0, offset=round(max(0, x - left), 2))
         return
-    is_title = b["role"] == "heading" and b.get("bold") and size > em * 1.12
-    if is_title and y > 180 and len(text) > 12 and size > em * 1.38:
-        is_title = False
-        size = em
-        b.update(role="body", bold=False)
+    is_title = b["role"] == "heading" and b.get("bold")
+    # Balance of both margins is invariant to page translation, zoom
+    # and a heading's vertical position within its own column.
+    inset_left, inset_right = x - left, left + width - u
+    centered = min(inset_left, inset_right) > 0 and abs(inset_left - inset_right) < min(
+        em, width * 0.1
+    )
     math = any(r.get("expr") for r in b["runs"])
     if not math:
         shade = any(r.get("shade") for r in b["runs"])
-        if (
-            (shade or is_title)
-            and y < 130
-            and text_units(text) > 6
-            and u - x > width * 0.55
-        ):
+        if (shade or is_title) and text_units(text) > 6 and u - x > width * 0.55:
             size = min(
                 max(size, (u - x) / text_units(text) / scale),
                 max(em * 1.4, size * 1.32),
@@ -237,27 +245,19 @@ def line_style(b, left, width, em, scale, practice=False):
             if len(re.findall("[一-鿿]", text)) >= 6 and "\t" not in text:
                 est = (u - x) / max(1, text_units(text))
                 size = 0.4 * size + 0.6 * min(1.15 * em, max(0.88 * em, est))
-        if practice and re.match(r"^\s*\d+[.．、，]", text):
-            size = em * 1.1
-            b["bold"] = True
         if size > 1.56 * em and height < em * 1.4:
             size = em
             b.update(role="body", bold=False)
     else:
         size = min(size, em * 1.14)
     center = (
-        (b["align"] == "center" or is_title)
-        and abs((x + u) * 0.5 - left - width * 0.5) < width * 0.05
+        centered
+        and not math
         and (
-            (is_title and y < 160)
+            is_title
             or b.get("rule")
             or any(r.get("shade") for r in b["runs"])
-            or (
-                y < 140
-                and u - x < width * 0.53
-                and not math
-                and not re.match(r"^[A-D0-9][.．]", text)
-            )
+            or (b["align"] == "center" and min(inset_left, inset_right) >= em)
         )
     )
     offset = (
@@ -343,21 +343,16 @@ def block_height(b, scale, ss):
     if b["kind"] == "p":
         math = [r for r in b["runs"] if r.get("expr")]
         if math:
-            return max(
-                [b["size"] * scale * 1.14]
-                + [
-                    (48 if "/" in r["expr"] else 36)
-                    if r.get("system")
-                    else 31
-                    if "(▲)" in r["expr"] and "/" in r["expr"]
-                    else 26
-                    if "/" in r["expr"]
-                    else 22
-                    if "(▲)" in r["expr"]
-                    else 16
-                    for r in math
-                ]
-            )
+            # Use observed ink height and the actual number of baselines.
+            # A fraction needs separate numerator and denominator baselines.
+            def depth(run):
+                rows = run.get("system") or [run["expr"]]
+                return sum(
+                    2 if re.search(r"\[[^\[\]]+/[^\[\]]+\]", v) else 1 for v in rows
+                )
+
+            lines = max(map(depth, math))
+            return max(h, b["size"] * max(1.14, lines)) * scale
         return max(b["size"] * scale * 1.08, b["leading"] * ss) * b.get("lines", 1)
     return h
 
@@ -478,9 +473,11 @@ def align_body(pg, col, page):
     end = min(y + 3 * blocks[-1]["size"], page.rect.height)
     if end - y > 3:
         rgb = raster(page, [0, y, page.rect.width, end], 2).astype(np.int16)
-        mask = (rgb[:, :, 0] - rgb[:, :, 1] > 65) & (rgb[:, :, 0] - rgb[:, :, 2] > 55)
+        rule = next(b["rule"] for b in blocks if b.get("rule"))
+        rgb_rule = np.array(list(bytes.fromhex(rule)))
+        mask = np.abs(rgb - rgb_rule).max(axis=2) < 48
         if mask.any(0).mean() > 0.57:
-            blocks[-1]["rule"] = next(b["rule"] for b in blocks if b.get("rule"))
+            blocks[-1]["rule"] = rule
             blocks[-1]["rule_gap"] = min(
                 16, max(3, round(float(np.median(np.nonzero(mask)[0])) * 0.5) - 5)
             )
@@ -521,7 +518,25 @@ def align_scans(ir, pdf=None, *, measured=True):
     if not ir.get("specialist_calls") or ir.get("review"):
         return
     for pg in ir["pages"]:
-        if not pg.get("scan") or pg.get("aligned") or len(pg["sections"]) != 1:
+        if not pg.get("scan") or pg.get("aligned") or not pg["sections"]:
+            continue
+        if len(pg["sections"]) > 1:
+            # A shared page margin cannot be re-estimated by one section.
+            # Retain planned column edges and refine only inline geometry.
+            # The render-based vertical adjustment expects one continuous band.
+            for section in pg["sections"]:
+                left = pg["margins"][0]
+                for col in section["columns"]:
+                    runs = [
+                        b
+                        for b in col["blocks"]
+                        if b["kind"] == "p" and b.get("size", 0) > 0
+                    ]
+                    if runs:
+                        em = median(b["size"] for b in runs)
+                        for b in runs:
+                            line_style(b, left, col["width"], em, pg["scale"][0])
+                    left += col["width"] + section["gap"]
             continue
         band = pg["sections"][0]
         if not all(c["blocks"] for c in band["columns"]):
@@ -552,8 +567,9 @@ def align_scans(ir, pdf=None, *, measured=True):
                 if s["source"] == "ocr"
                 and not s.get("expr")
                 and len(s["text"]) >= 5
-                and s["size"] >= 5
+                and s["size"] > 0
             ]
+            or [s["size"] for s in pg["source"] if s.get("size", 0) > 0]
             or [10]
         )
         scale, ss = pg["scale"]
@@ -561,7 +577,6 @@ def align_scans(ir, pdf=None, *, measured=True):
         for j, c in enumerate(band["columns"]):
             width = c["width"]
             origin = c["left"]
-            practice = sum(b.get("method") == "exercise_row" for b in c["blocks"]) >= 2
             inline_icons(
                 pdf[pg["number"] - 1] if pdf is not None else None,
                 c["blocks"],
@@ -599,21 +614,13 @@ def align_scans(ir, pdf=None, *, measured=True):
                 else:
                     if b["kind"] == "p":
                         b["start_x"] = anchors[b["box"][0]]
-                    line_style(b, origin, width, em, scale, practice)
+                    line_style(b, origin, width, em, scale)
             paragraphs(blocks, origin, width, em, text_units)
             caption_rows(blocks, lookup, em)
             c["blocks"] = blocks
-            mark = (
-                blocks[-1]["kind"] == "figure"
-                and blocks[-1]["box"][1] > pg["height"] * 0.92
-            )
-            before = gaps(
-                blocks,
-                scale,
-                ss,
-                top,
-                pg["height"] - max(65 if mark else 32, bottom) - 7,
-            )
+            # Allow enough vertical slack for Word's ending paragraph and footer.
+            reserved = max(bottom, (3 if pg.get("footer") else 2) * em)
+            before = gaps(blocks, scale, ss, top, pg["height"] - reserved - em)
             for i, v in enumerate(before):
                 pg["spacing"][f"0.{j}.{i}"] = v
         # With no local renderer, leave the same headroom as the first
