@@ -13,7 +13,7 @@ from .markers import ring
 from .math_scan import normalize_latex
 from .parse import inside, overlap, rounded
 from .quality import math_symbols
-from .scan_math_regions import cluster, components, extent
+from .scan_math_regions import cluster, components, extent, stacks
 
 
 def number_and_body(page, region, models, context=()):
@@ -297,6 +297,72 @@ def decode_row(models, im, line, q, marker, punct):
             return val + marker + punct, scores[val]
 
 
+def rescue_rows(page, part, rows, models):
+    """A separated numerator can masquerade as an extra equation in a system."""
+    from .verify_math import contrast_read
+
+    groups = part["rows"]
+    if part["labels"] or part["lead"] or part["trail"]:
+        return
+    if (
+        len(groups) == 3
+        and rows[0]
+        and re.search("[=<>≤≥]", rows[0][0])
+        and not all(rows[1:])
+    ):
+        rest = groups[1] + groups[2]
+        r = extent(rest)
+        if (
+            r.height > 2.7 * part["size"]
+            or not stacks(rest, r)
+            or (rows[1] and re.search("[=<>≤≥]", rows[1][0]))
+        ):
+            return
+        kind = "system"
+    elif len(groups) == 1 and not rows[0]:
+        rest = groups[0]
+        r = extent(rest)
+        if not stacks(rest, r):
+            return
+        kind = "power"
+    else:
+        return
+    obs = contrast_read(page, r, models, signed_powers=True)
+    votes = Counter(a["expr"] for a in obs if a["score"] >= 0.93)
+    if not votes or votes.most_common(1)[0][1] < 2:
+        return
+    val = votes.most_common(1)[0][0]
+    if not re.search(r"\[[^/]+/[^/]+\]", val):
+        return
+    if kind == "system":
+        if not re.search("[=<>≤≥]", val) or not re.search("[a-zA-Z]", val):
+            return
+        known = [
+            t for t in part["hit"] if t["box"][1] >= r.y0 - 2 and t["confidence"] > 0.95
+        ]
+        if not known or any(
+            d not in val for t in known for d in re.findall(r"\d+", t["text"])
+        ):
+            return
+    else:
+        if not re.search(r"\^\{-\d+\}", val):
+            return
+        raw = "".join(s["text"] for s in sorted(part["hit"], key=lambda s: s["box"][0]))
+        raw = unicodedata.normalize("NFKC", raw).replace("°", "0")
+        digits = re.sub(r"\D", "", raw)
+        evidence = re.sub(r"\D", "", part["label"] + val)
+        chars = iter(evidence)
+        if (
+            len(digits) < 4
+            or not evidence.startswith(digits[0])
+            or not all(d in chars for d in digits)
+        ):
+            return
+    part["row_votes"] = obs
+    row = (val, min(a["score"] for a in obs if a["expr"] == val))
+    return [rows[0], row] if kind == "system" else [row]
+
+
 def recover_worked(page, layout, spans, models, issues):
     for j, parts in enumerate(regions(page, layout, spans, models)):
         for i, part in enumerate(parts):
@@ -305,6 +371,8 @@ def recover_worked(page, layout, spans, models, issues):
                 continue
             em = part["size"]
             rows = [read_expression(page, row, em, models) for row in part["rows"]]
+            if not all(rows):
+                rows = rescue_rows(page, part, rows, models) or rows
             if not all(rows):
                 issues.append(
                     dict(
@@ -373,6 +441,7 @@ def recover_worked(page, layout, spans, models, issues):
                     system=exprs if len(exprs) > 1 else None,
                     confidence=min(t[1] for t in rows),
                     exercise_row=j,
+                    **({"row_votes": part["row_votes"]} if "row_votes" in part else {}),
                 )
             )
             issues.append(

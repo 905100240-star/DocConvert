@@ -228,15 +228,26 @@ def inspect_docx(path, ir):
                 for b in page_blocks(p)
             ),
             inline_icons=sum(
-                b.get("icon_count", 0) for p in ir["pages"] for b in page_blocks(p)
+                bool(r.get("icon"))
+                for p in ir["pages"]
+                for b in page_blocks(p)
+                for r in b.get("runs", [])
             ),
+            det6_pages=sum("det6_regions" in p for p in ir["pages"]),
+            det6_regions=sum(p.get("det6_regions", 0) for p in ir["pages"]),
             verified_math=sum(
-                s.get("method") == "verified_math"
+                bool(
+                    s.get("method") == "verified_math"
+                    or s.get("sign_checks")
+                    or s.get("math_evidence")
+                    or s.get("row_votes")
+                )
                 for p in ir["pages"]
                 for s in p["source"]
             ),
             recovered_lines=sum(
-                s.get("method") in ("answer_line", "uncovered_line")
+                s.get("method")
+                in ("answer_line", "uncovered_line", "det6_line", "form_symbols")
                 for p in ir["pages"]
                 for s in p["source"]
             ),
@@ -432,6 +443,12 @@ def fit_pages(pdf, ir, path, *, word=False):
             errors = trial_errors
             clearance = trial_clearance
             selected = other
+    if best["pages"] == n and any(p.get("aligned") for p in ir["pages"]):
+        from .wrap import fit_wraps
+
+        selected, best = fit_wraps(
+            pdf, ir, path, selected, best, history, index, office
+        )
     if selected != path:
         os.replace(selected, path)
     ir["quality"]["rendered_pages"] = best["pages"]

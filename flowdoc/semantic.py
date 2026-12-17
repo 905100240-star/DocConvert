@@ -127,6 +127,7 @@ def paragraphs(blocks, left, width, em, units):
                 runs=runs,
                 lines=len(part),
                 line_boxes=boxes,
+                line_lengths=[len("".join(content(v).split())) for v in part],
                 first_ids=part[0]["ids"],
                 align="justify",
                 offset=round(max(0, start - left), 2),

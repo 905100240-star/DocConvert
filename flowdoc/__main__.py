@@ -8,13 +8,17 @@ from pathlib import Path
 
 import pymupdf as fitz
 
+from .algebra_regions import algebra_regions
 from .answers import recover_answers
 from .coverage import audit_page
-from .inference import Specialists
+from .detector6 import detect, supplement
+from .fraction_check import check_fractions
+from .inference import ROOT, Specialists
 from .inline import recover_inline
 from .layout import DEFAULT, Layout
 from .markers import recover_text_markers
 from .math_scan import recover_math
+from .mixed_detect import recover_mixed
 from .mixed_powers import recover_powers
 from .parse import LocalOCR, digest, extract
 from .plan import plan
@@ -45,7 +49,17 @@ def build(pdf, path, profile=None, cache=None, use_layout=True, specialists=True
         if p.rotation:
             p.remove_rotation()
         layout = detector.detect(p) if detector else []
-        spans, images, scan = extract(p, ocr, issues, layout)
+        regions = None
+        has_det6 = models is not None and (ROOT / "det6/inference.onnx").is_file()
+
+        def rescue(items):
+            nonlocal regions
+            regions = detect(p, models)
+            supplement(p, items, layout, models, issues, regions, rescue=True)
+
+        spans, images, scan = extract(
+            p, ocr, issues, layout, rescue if has_det6 else None
+        )
         if models and any(s["source"] == "ocr" for s in spans):
             text_pass(p, layout, spans, models)
             if scan:
@@ -60,6 +74,15 @@ def build(pdf, path, profile=None, cache=None, use_layout=True, specialists=True
                 recover_powers(p, spans, models, issues)
                 verify_expressions(p, spans, layout, models, issues)
                 audit_page(p, spans, layout, models, issues)
+                if has_det6:
+                    if regions is None:
+                        regions = detect(p, models)
+                    check_fractions(p, spans, regions, models, issues)
+                    algebra_regions(p, spans, layout, models, issues, regions)
+                    recover_mixed(p, spans, layout, models, issues, regions)
+                    supplement(p, spans, layout, models, issues, regions)
+                else:
+                    issues.append(dict(code="detector_missing", page=i + 1))
         ph = {**hints.get("defaults", {}), **hints.get("pages", {}).get(str(i + 1), {})}
         if "review_columns" in ph:
             if not scan:
@@ -68,6 +91,8 @@ def build(pdf, path, profile=None, cache=None, use_layout=True, specialists=True
         else:
             page = plan(p, spans, images, scan, ph, issues, layout, models)
         page["layout"] = layout
+        if regions is not None:
+            page["det6_regions"] = len(regions)
         pages.append(page)
     return dict(
         schema="flowdoc/1",

@@ -102,7 +102,12 @@ def para(rows, width, left, body_size):
                     and re.search(r"[a-zA-Z0-9.,;:?!\]\)]$", a)
                 ):
                     t = " " + t
-            if s.get("method") in ("mixed_powers", "inline_algebra", "answer_line"):
+            if s.get("method") in (
+                "mixed_powers",
+                "inline_algebra",
+                "answer_line",
+                "form_symbols",
+            ):
                 for part in s["parts"]:
                     runs.append(dict(attrs, **part))
             elif s.get("method") == "worked_math" and (s.get("lead") or s.get("trail")):
@@ -122,6 +127,7 @@ def para(rows, width, left, body_size):
                     runs.append(dict(attrs, text=part, expr=part))
             elif (
                 runs
+                and not runs[-1].get("icon")
                 and not attrs["expr"]
                 and all(runs[-1][k] == v for k, v in attrs.items())
             ):

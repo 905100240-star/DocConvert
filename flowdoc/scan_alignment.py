@@ -92,7 +92,13 @@ def split_line(b, lookup, em, width):
     items = [lookup[k] for k in b["ids"]]
     if any(
         v.get("method")
-        in ("mixed_powers", "prose_slots", "numbered_slots", "worked_math")
+        in (
+            "mixed_powers",
+            "prose_slots",
+            "numbered_slots",
+            "worked_math",
+            "form_symbols",
+        )
         for v in items
     ):
         return b

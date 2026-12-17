@@ -195,7 +195,7 @@ class LocalOCR:
         return out
 
 
-def paper_scan(page, clip, ocr, issues):
+def paper_scan(page, clip, ocr, issues, fallback=None):
     # Two-up exams: split only across a clear central strip.
     w, h = clip.width, clip.height
     parts = [clip]
@@ -243,6 +243,8 @@ def paper_scan(page, clip, ocr, issues):
             low=[s["id"] for s in out if s["confidence"] < 0.9],
         )
     )
+    if not out and fallback:
+        fallback(out)
     if not out:
         raise ValueError(
             f"No OCR text on scan page {page.number + 1}. Review the original."
@@ -250,7 +252,7 @@ def paper_scan(page, clip, ocr, issues):
     return out
 
 
-def extract(page, ocr, issues, layout=()):
+def extract(page, ocr, issues, layout=(), fallback=None):
     spans = get_spans(page)
     rect = page.rect
     images = []
@@ -263,7 +265,7 @@ def extract(page, ocr, issues, layout=()):
     if (
         scan or (not visible and images and sum(overlap(rect, b) for b in images) > 0.6)
     ) and len("".join(s["text"] for s in visible)) < 30:
-        recognized = paper_scan(page, rect, ocr, issues)
+        recognized = paper_scan(page, rect, ocr, issues, fallback)
         from .scan import add_fractions, retry_lines
 
         retry_lines(page, ocr, recognized)
@@ -291,7 +293,7 @@ def extract(page, ocr, issues, layout=()):
             )
         )
     if not spans and not images and page.get_drawings():
-        return paper_scan(page, rect, ocr, issues), [], True
+        return paper_scan(page, rect, ocr, issues, fallback), [], True
     # A native page can contain scanned paragraphs or a pasted table.
     # Read only uncovered raster areas with a text or table prediction.
     for k, b in enumerate(images[:]):

@@ -60,6 +60,22 @@ COMMANDS = {
 def normalize_latex(src, *, signed_powers=False):
     """Allow only a small math grammar. Never evaluate TeX or pass it to an external process."""
     v = unicodedata.normalize("NFKC", src)
+    if signed_powers:
+        # Only unwrap a single expression. Do not flatten matrices or multiline TeX.
+        wrapper = re.fullmatch(
+            r"\s*\\begin\s*\{array\}\s*\{\s*[clr]\s*\}\s*\{(.*)\}\s*(?:\\\\)?\s*\\end\s*\{array\}\s*",
+            v,
+        )
+        if wrapper and not re.search(r"&|\\\\", wrapper[1]):
+            v = wrapper[1]
+        v = re.sub(
+            r"\\(?:mathfrak|pmb|mathbf|mathrm)\s*\{\s*([a-zA-Z0-9]+)\s*\}", r" \1 ", v
+        )
+        v = re.sub(
+            r"(?<![\^_])\{\s*(\([^{}]*\^\s*\{\s*\d+\s*\}[^{}]*\))\s*\}(?=\s*\^)",
+            r"\1",
+            v,
+        )
     # Strip *style-only* groups before parsing fractions. Removing just the
     # command leaves nested braces inside a numerator, e.g. \frac{\mathbf{m}+n}{2}.
     if "frac" in v:
@@ -75,6 +91,9 @@ def normalize_latex(src, *, signed_powers=False):
     v = re.sub(r"\{\{([a-zA-Zπ0-9.]+)\}\}", r"{\1}", v)
     v = re.sub(r"\\frac\{([a-zA-Zπ0-9.+-]+)\}\{([a-zA-Zπ0-9.+-]+)\}", r"[\1/\2]", v)
     v = re.sub(r"\^([0-9])", r"^{\1}", v)
+    # Preserve group boundaries: flattening a-(b+c) would change a signed power.
+    if signed_powers and re.search(r"\^\{[^{}]*\{[^{}]*[+-][^{}]*\}", v):
+        return None
     v = re.sub(r"(?<![_^])\{([^{}]*)\}", r"\1", v)
     v = v.replace("^{°}", "°")
     if (
@@ -83,7 +102,11 @@ def normalize_latex(src, *, signed_powers=False):
         or not re.fullmatch(r"[0-9a-zA-Z π°:·±≈≤≥≠<>×÷+=%./,()\[\]{}^_-]+", v)
     ):
         return None
-    if not re.search(r"\d", v) or not re.search(r"[÷×+:=/%^<>≤≥-]", v):
+    if not re.search(r"\d", v) and not (
+        signed_powers and re.search(r"\^\{[a-zA-Z]+[+-][a-zA-Z]+\}", v)
+    ):
+        return None
+    if not re.search(r"[÷×+:=/%^<>≤≥-]", v):
         return None
     if re.search(r"[a-zA-Z]{3}|[=÷×+]{2}|[,{]$|^[-+.]{2}", v):
         return None
@@ -92,7 +115,7 @@ def normalize_latex(src, *, signed_powers=False):
     cleaned = re.sub(r"[_^]\{[0-9a-zA-Z]+\}", "", v)
     if signed_powers:
         cleaned = re.sub(
-            r"(?<=[0-9a-zA-Z)])\^\{[0-9a-zA-Z]{1,5}[+-][0-9a-zA-Z]{1,5}\}",
+            r"(?<=[0-9a-zA-Z)])\^\{(?:[0-9a-zA-Z]{1,5}(?:[+-][0-9a-zA-Z]{1,5}){1,3}|-\d{1,3})\}",
             "",
             cleaned,
         )

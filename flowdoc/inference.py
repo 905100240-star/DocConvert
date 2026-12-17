@@ -14,6 +14,7 @@ from .parse import digest
 
 ROOT = Path(__file__).resolve().parents[1] / "models"
 HASHES = {
+    "det6/inference.onnx": "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e",
     "mfr/encoder_model.onnx": "080a3f660f08bc9ebcacdd96e34be6b6400f8c7e62d7cd0dd8251badc37f610b",
     "mfr/decoder_model.onnx": "917deb98e91a0453c5f234f58a0f32f9fb037de8527c7eb4ed394daf9e692f2a",
     "mfr/tokenizer.json": "4ffbeb2143e6a38324bb6111b7a8109530d38a076a8439aa5777535f0a32758a",
@@ -103,6 +104,10 @@ class Specialists:
 
     def recognize(self, rgb):
         """Greedy CTC on one isolated horizontal line."""
+        return self.recognize_positions(rgb)[:2]
+
+    def recognize_positions(self, rgb):
+        """Return CTC peaks in normalized crop coordinates, excluding right padding."""
         h, w = rgb.shape[:2]
         span = min(2400, max(8, round(w * 48 / h)))
         row = np.zeros((48, max(320, span), 3), np.float32)
@@ -113,10 +118,13 @@ class Specialists:
         ids = pred.argmax(1)
         sel = (ids != 0) & np.r_[True, ids[1:] != ids[:-1]]
         if not sel.any():
-            return "", 0.0
-        return "".join(self.alphabet[i] for i in ids[sel]), round(
-            float(pred[sel, ids[sel]].mean()), 4
-        )
+            return "", 0.0, []
+        score = round(float(pred[sel, ids[sel]].mean()), 4)
+        units = [self.alphabet[i] for i in ids[sel]]
+        peaks = (
+            (np.flatnonzero(sel) + 0.5) * row.shape[1] / (len(ids) * span)
+        ).tolist()
+        return "".join(units), score, [x for s, x in zip(units, peaks) for _ in s]
 
     def cells(self, rgb, kind):
         h, w = rgb.shape[:2]

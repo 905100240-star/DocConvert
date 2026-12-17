@@ -30,7 +30,7 @@ class Window:
         self.folder = tk.StringVar()
         self.details = tk.BooleanVar(value=False)
         self.fit = tk.StringVar(value="none")
-        root.title("FlowDoc 6  ·  PDF 转 Word")
+        root.title("FlowDoc 7  ·  PDF 转 Word")
         root.geometry("770x555")
         root.minsize(665, 480)
         root.configure(bg="#f4f6f8")
@@ -209,6 +209,8 @@ class Window:
                     info += f"\n已合并 {q['logical_paragraphs']} 个跨行段落。"
                 if q["diagram_text_rows"] or q["inline_icons"]:
                     info += f"\n已恢复 {q['diagram_text_rows']} 行图下标注和 {q['inline_icons']} 个行内图形。"
+                if q.get("det6_pages"):
+                    info += f"\n双路文字检测覆盖 {q['det6_pages']} 页，第二路发现 {q['det6_regions']} 个候选区域。"
                 if q["verified_math"] or q["recovered_lines"]:
                     info += f"\n局部复识后更新 {q['verified_math']} 个算式，补回 {q['recovered_lines']} 行内容。"
                 if q["numbered_slots"]:
@@ -236,6 +238,7 @@ class Window:
                         "算符、题号或公式结构待核对",
                     ),
                     ({"diagram_annotation"}, "部分标注随插图保留"),
+                    ({"detector_missing"}, "第二路文字检测模型未安装"),
                     ({"coverage_uncertain", "coverage_limit"}, "原稿可能有未识别区域"),
                     (
                         {"recovered_line", "verified_math", "margin_strip"},

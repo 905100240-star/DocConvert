@@ -4,15 +4,15 @@ FlowDoc · 内网离线 PDF 转 DOCX
 
 > 本仓库保存源码、测试、依赖清单和模型配置。模型权重、离线安装包、原始文档、样本校订文件和生成结果保留在本地。下文中的 `output/`、`profiles/` 和 `wheels/` 路径指向本地工作目录，克隆仓库后需单独准备相应文件。模型校验值见 [inference.py](flowdoc/inference.py) 和 [layout.py](flowdoc/layout.py)。
 
-**V6 自动模式 · 2026-12-17**　扫描页会检查漏行、题图标注和可疑运算符，并把跨行题干合成可连续编辑的 Word 段落。可用本机 Word 或 LibreOffice 回渲后微调段距。[V6 验收记录](output/v6/验收记录.md) 提供三份 GPT 参考稿的对照、原图与导出结果、公式错例及样本索引。
+**V7 自动模式 · 2026-12-17**　扫描件新增 PP-OCRv6 small 检测器，用两种裁剪复核漏行，并结合公式识别和笔画证据核对分式、变量指数及中文夹算式的题干。选择本机 Word 或 LibreOffice 回渲后，程序会尝试让可编辑段落的换行点贴近原稿。[V7 验收记录](output/v7/验收记录.md) 含样本、原图对照和剩余错例。
 
 这版优先保全内容，再恢复可以继续编辑的 Word 对象。运行时只读本地文件，在 CPU 上推理。主流程不接大模型、MEP、云端 OCR 或其他在线服务。
 
-**本机直接运行**　双击 [FlowDoc.exe](output/v6/desktop/FlowDoc/FlowDoc.exe)，选择 PDF，可多选。选好输出位置后点击“开始转换”。默认写入原文件旁，遇到重名自动编号。双击结果行查看位置和建议复核页。
+**本机直接运行**　双击 [FlowDoc.exe](output/v7/desktop/FlowDoc/FlowDoc.exe)，选择 PDF，可多选。选好输出位置后点击“开始转换”。默认写入原文件旁，遇到重名自动编号。双击结果行查看位置和建议复核页。
 
-**拷贝到内网**　将 [Windows x64 离线包](output/v6/desktop/FlowDoc-win-x64.zip) 整包解压，保留 EXE 与 `_internal` 的相对位置。无需安装 Python 或另外下载模型。另附 [SHA-256](output/v6/desktop/FlowDoc-win-x64.zip.sha256)。压缩包约 620 MB，解压后约 836 MB。若目标机缺少 VC 运行库，需由内网管理员提供 Microsoft Visual C++ 2015–2022 x64 运行库。EXE 未做代码签名。请使用本地磁盘路径，文件按原文密级保管。
+**拷贝到内网**　将 [Windows x64 离线包](output/v7/desktop/FlowDoc-win-x64.zip) 整包解压，保留 EXE 与 `_internal` 的相对位置。无需安装 Python 或另外下载模型。另附 [SHA-256](output/v7/desktop/FlowDoc-win-x64.zip.sha256)。压缩包约 627 MB，解压后约 846 MB。若目标机缺少 VC 运行库，需由内网管理员提供 Microsoft Visual C++ 2015–2022 x64 运行库。EXE 未做代码签名。请使用本地磁盘路径，文件按原文密级保管。
 
-**查看效果**　[Word 版](output/v6/word/) 和 [通用版](output/v6/automatic/) 各有 15 份，含 46 页扫描件和 17 页原生 PDF 转换结果。[结构、位置、公式与回渲结果](output/v6/metrics.json) 可供复核。另保留 [V5.1](output/v5/验收记录.md)、[V4 样本](output/v4/automatic/)、[V3 结果](output/v3/验收记录.md)、[V1 自动版](output/automatic/)、[V1 逐份校订样本](output/docx/) 和[原路线设计报告](output/PDF2DOCX-architecture.md)。
+**查看效果**　[Word 版](output/v7/word/) 和 [通用版](output/v7/automatic/) 各有 18 份，含 57 页扫描件和 17 页原生 PDF 转换结果。[结构、位置、公式与回渲结果](output/v7/metrics.json) 可供复核。另保留 [V6](output/v6/验收记录.md)、[V5.1](output/v5/验收记录.md)、[V4 样本](output/v4/automatic/)、[V3 结果](output/v3/验收记录.md)、[V1 自动版](output/automatic/)、[V1 逐份校订样本](output/docx/) 和[原路线设计报告](output/PDF2DOCX-architecture.md)。
 
 ## 使用条件
 
@@ -21,6 +21,7 @@ FlowDoc · 内网离线 PDF 转 DOCX
 - 选用已安装的 LibreOffice 做本地分页检查。程序会查找 PATH、Windows 常用安装位置和本机 `D:\LibreOffice\program\soffice.com`。可以把环境变量 `FLOWDOC_SOFFICE` 设为 soffice.com 的绝对路径。桌面版检测到 LibreOffice 就默认启用，找不到时默认不回渲。压缩包未捆绑 LibreOffice。
 - 启用分页检查时，先生成基线 DOCX，回渲后最多试两轮更紧凑的排版。优先修改发生溢出的页。仅在页数改善、可匹配的原文片段数量未下降、DOCX 回读通过时采用候选。回渲 PDF 和 LibreOffice 临时用户配置放在临时目录，正常结束时自动清理。关闭后会跳过此步骤，密排文档可能增加页数。
 - 页数一致后，扫描页最多再尝试两轮按栏微调段前间距。只有页数正确、分页锚点数未减少、保留至少 99% 的位置匹配且共同位置的平均纵向偏差降低超过 0.25 磅，才采用候选。关闭分页检查时仍会按扫描坐标排版，密集页面预留空间。
+- 对可唯一匹配的长段落，V7 再尝试一次整段统一字距调整。比较实际换行与扫描行边界，只有总偏差降低、页数和所调段落行数不变、分页检查未恶化且位置匹配通过时才保留。段落仍可自然换行。
 - 版面受字体与阅读软件影响。建议保留宋体、黑体、Times New Roman 和 Cambria Math。编辑正文后 Word 会重新排版。
 - 使用已解锁的 PDF。扫描图、复杂公式、合同金额、表格合并关系和分栏阅读顺序请复核。没有识别出文字的整页扫描件会提示失败。无网络下载兜底。
 - 桌面版固定走自动流程，不能靠修改 PDF 文件名触发样本校订。默认不留 OCR 缓存。可选的 JSON 会包含原文、坐标、OCR 结果与问题标记。
@@ -41,7 +42,7 @@ $python = '.\.venv\Scripts\python.exe'
 | `--fit-word` | 直接使用本机 Word 验证分页和位置，与 `--fit` 二选一 |
 | `--ir 路径.json` | 输出原始证据、版面区域、分页候选、来源与检查结果 |
 | `--cache 目录` | 本机复用相同像素和 OCR 设置的识别结果，可能包含原文 |
-| `--baseline` | 关闭本版新增的专用模型，保留原版面模型与双尺度 OCR，供同源对照 |
+| `--baseline` | 关闭专用模型和第二路检测，保留原版面模型与双尺度 OCR，供同源对照 |
 | `--no-layout` | 关闭版面模型，依赖坐标和线条规则，仍可对扫描页 OCR |
 | `--review 文件.json` | 显式使用 SHA-256 匹配的整份校订配置，替代自动版面规划 |
 
@@ -53,7 +54,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe app.py
 ```
 
-当前源码环境另有 PyInstaller 6.22.3。`tools\build.ps1` 用于开发者重建 EXE，重建会替换 `output\v6\desktop\FlowDoc` 目录。打包工具不属于运行时依赖，离线安装锁文件仅用于运行程序。发布包与普通自动转换均不读取 GPT、WPS 或其他参考 DOCX。
+当前源码环境另有 PyInstaller 6.22.3。`tools\build.ps1` 用于开发者重建 EXE，重建会替换 `output\v7\desktop\FlowDoc` 目录。打包工具不属于运行时依赖，离线安装锁文件仅用于运行程序。发布包与普通自动转换均不读取 GPT、WPS 或其他参考 DOCX。
 
 ### 复现三份校订样本
 
@@ -82,6 +83,9 @@ foreach ($id in $cases.Keys) {
 | `layout.py`、`regions.py` | 本地版面推理，与可见文字、图形、表格线及公式位置交叉核对 |
 | `bands.py`、`plan.py` | 按高度识别栏宽变化，重建段落和阅读顺序，检查来源是否恰好归属一次 |
 | `inference.py`、`rescan.py` | 本地模型校验、按需 CPU 推理、PP-OCRv6 复识、三栏扫描件栏缝估计 |
+| `detector6.py` | 独立检测、双视图补行、文字和填涂示例分离，避免重叠写入表格和图片 |
+| `algebra_regions.py`、`mixed_detect.py`、`fraction_check.py` | 整式重新定位、文字与公式边界识别、核对指数变量和分子符号 |
+| `wrap.py` | 比较实际断行，试调段落字距并在分页或匹配变差时撤销 |
 | `cell_model.py` | 有线表和无线表单元格检测、合并拓扑、单元格复识与分数恢复 |
 | `math_scan.py`、`inline.py` | 公式行分题、行内分数和运算符、公式邻近文字补识、受限语法解析 |
 | `answers.py`、`fraction_rows.py`、`scan_regions.py` | 带编号的答题横线、连续分数、页边文字、图形选项、数轴与统计图 |
@@ -100,25 +104,26 @@ foreach ($id in $cases.Keys) {
 
 ### 模型和部署边界
 
-新版本包含 8 个模型，合计 9 个 ONNX 图。保留以下四个原有模型。沿用 V2 的 [4 个专用模型](output/v2/验收记录.md)，按需使用 ONNX Runtime CPU 推理。PP-OCRv6 small 用作文字识别器，文本检测沿用 RapidOCR 的 v4 模型。各单模型均低于 1 亿参数上限，图中元素统计不等同于训练时参数精确值。未使用内网大模型、UniRec 或外部服务。
+V7 包含 9 个模型，合计 10 个 ONNX 图。下表列出原有版面与 OCR 模型及新增的 PP-OCRv6 small 检测器。另沿用 [4 个专用模型](output/v2/验收记录.md)，分别用于 PP-OCRv6 文字复识、两类 RT-DETR-L 表格单元格检测及 Pix2Text-MFR 公式识别。各单模型遵守低于 1 亿参数的限制。表格统计 ONNX 初始化器的元素数，与训练参数数目可能有差异。运行时使用 ONNX Runtime CPU，未接入 UniRec、MEP 或云服务。
 
 | 本地模型 | 图内统计元素数 | SHA-256 前 16 位 |
 |---|---:|---|
+| [PP-OCRv6_small_det](https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx) | 2,453,368 | `d73e0058b7a8086b` |
 | PP-DocLayoutV4 ONNX | 34,076,352 | `47e158c877ba0826` |
 | ch_PP-OCRv4_det_infer | 1,171,841 | `d2a7720d45a54257` |
 | ch_PP-OCRv4_rec_infer | 2,690,407 | `48fc40f24f6d2a20` |
 | ch_ppocr_mobile_v2.0_cls_infer | 133,777 | `e47acedf663230f8` |
 
-版面模型来自 [PaddlePaddle 的 PP-DocLayoutV4_onnx](https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_onnx)，程序内固定 SHA-256。OCR 权重来自 [RapidOCR 的 ONNX Runtime 发行包](https://pypi.org/project/rapidocr-onnxruntime/1.4.4/)，运行依赖和哈希见 `requirements-win.lock`。这些链接只用于查看来源。
+版面模型来自 [PaddlePaddle 的 PP-DocLayoutV4_onnx](https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_onnx)，程序内固定 SHA-256。PP-OCRv4 和方向分类权重来自 [RapidOCR 的 ONNX Runtime 发行包](https://pypi.org/project/rapidocr-onnxruntime/1.4.4/)，运行依赖和哈希见 `requirements-win.lock`。这些链接只用于查看来源。源码运行时将新增检测权重放在 `models/det6/inference.onnx`。若权重缺失，扫描页保留原识别流程并记录 `detector_missing`。打包时强制校验权重。
 
 
 ### 自动转换回归测试
 
 ```powershell
-.\.venv\Scripts\python.exe -m tools.benchmark_v6 output/v6/word output/v6/automatic
-.\.venv\Scripts\python.exe -m tools.scan_benchmark output/v6/automatic
-.\.venv\Scripts\python.exe -m tools.scan_benchmark output/v6/automatic --extra
-.\.venv\Scripts\python.exe -m tools.algebra_benchmark output/v6/automatic
+.\.venv\Scripts\python.exe -m tools.benchmark_v6 output/v7/word output/v7/automatic
+.\.venv\Scripts\python.exe -m tools.scan_benchmark output/v7/automatic
+.\.venv\Scripts\python.exe -m tools.scan_benchmark output/v7/automatic --extra
+.\.venv\Scripts\python.exe -m tools.algebra_benchmark output/v7/automatic
 ```
 
-以上命令读取 DOCX 中的 Word 公式结构。评分样本来自项目验收记录，脚本内的标注只用于评测。程序和便携包均不读取评测脚本。请勿将开发样本命中率当作未知扫描件的正确率。
+`benchmark_v6` 是沿用的评测入口，读取新旧版本的 DOCX。V7 增加 `hold7` 诊断组和 `fresh7` 复测组。以上命令读取 DOCX 中的 Word 公式结构。评分样本来自项目验收记录，脚本内的标注只用于评测。程序和便携包均不读取评测脚本。请勿将开发样本命中率当作未知扫描件的正确率。
