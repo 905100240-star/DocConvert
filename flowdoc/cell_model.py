@@ -220,7 +220,7 @@ def propose_table(page, region, models, spans=(), trace=None):
     return kind, boxes, grid
 
 
-def model_tables(page, layout, spans, tabs, figs, models, issues):
+def model_tables(page, layout, spans, tabs, figs, models, issues, *, exclude=()):
     for index, d in enumerate(layout):
         r = d["box"]
         if d["type"] != "table" or d["score"] < 0.60:
@@ -241,7 +241,11 @@ def model_tables(page, layout, spans, tabs, figs, models, issues):
             continue
         xs, ys, topo = grid
         region = [xs[0], ys[0], xs[-1], ys[-1]]
+        # Rereads replace entries in the live evidence list. Preserve that
+        # identity even when another region on the page owns stamp labels.
         items = [s for s in spans if inside(s, region)]
+        if any(s["id"] in exclude for s in items):
+            continue
         if trace and any(inside(s, r) != inside(s, region) for s in spans):
             continue
         if not items or any(s["id"] in t["ids"] for s in items for t in tabs):

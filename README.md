@@ -4,6 +4,10 @@ FlowDoc · 内网离线 PDF 转 DOCX
 
 > 本仓库保存源码、测试、依赖清单和模型配置。模型权重、离线安装包、原始文档、样本校订文件和生成结果保留在本地。下文中的 `output/`、`profiles/` 和 `wheels/` 路径指向本地工作目录，克隆仓库后需单独准备相应文件。模型校验值见 [inference.py](flowdoc/inference.py) 和 [layout.py](flowdoc/layout.py)。
 
+**V10.2 扫描件自动模式候选版 · 2026-12-18**　[本机启动](output/v10.2/desktop/FlowDoc/FlowDoc.exe) · [内网离线包](output/v10.2/desktop/FlowDoc-10.2-offline-win-x64.zip) · [SHA-256](output/v10.2/desktop/FlowDoc-10.2-offline-win-x64.zip.sha256) · [五份自动转换结果](output/v10.2/converted/) · [泛化检查、评测和局限](docs/v102.md)
+
+本版新增合并单元格和短表头分隔线识别、大单元格多行排版、叠印图章分离、分式交叉复识和复合底数校验。只对符合条件的源图章使用置于文字下方的透明图片。5 份示例共 7 页，Word 回渲页数一致。仍需核对签名、印色和复杂公式。30 页数学册复用原识别回放，94 处复合底数通过结构检查，公式精确匹配仍为 209/251。
+
 **V10.1 扫描件自动模式候选版 · 2026-12-18**　[本机启动](output/v10.1/desktop/FlowDoc/FlowDoc.exe) · [内网离线包](output/v10.1/desktop/FlowDoc-10.1-offline-win-x64.zip) · [SHA-256](output/v10.1/desktop/FlowDoc-10.1-offline-win-x64.zip.sha256) · [四份示例](output/v10.1/converted/) · [跨文档评测与局限](docs/v101.md)
 
 直接转换按最终字号补偿段距。用本机 Word 检查时，可进一步校正段内换行和行尾宽度。开发组 12 份直接输出的文字定位点纵向平均绝对偏差由 27.61 pt 降到 17.85 pt，另在 13 份启用 Word 回渲的材料上，147 个可测行尾偏差由 31.12 pt 降到 5.99 pt。比较以 OCR 片段为基准，无法代表整页保真率。新增段落漏行复识与印章、表格独立核验。叠印图形和表格列仍可能丢失或错位，请先检查风险页。
@@ -120,7 +124,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe app.py
 ```
 
-当前源码环境另有 PyInstaller 6.22.3。`tools\build.ps1` 用于开发者重建 EXE，重建会替换对应版本的桌面程序目录。默认输出到 `output/v10.1-core`，加 `-UniRec` 输出到 `output/v10.1-unirec`，加 `-PaddleVL` 输出到 `output/v10.1`。打包工具不属于运行时依赖，离线安装锁文件仅用于运行程序。发布包与普通自动转换均不读取 GPT、WPS 或其他参考 DOCX。
+当前源码环境另有 PyInstaller 6.22.3。`tools\build.ps1` 用于开发者重建 EXE，重建会替换对应版本的桌面程序目录。默认输出到 `output/v10.2-core`，加 `-UniRec` 输出到 `output/v10.2-unirec`，加 `-PaddleVL` 输出到 `output/v10.2`。打包工具不属于运行时依赖，离线安装锁文件仅用于运行程序。发布包与普通自动转换均不读取 GPT、WPS 或其他参考 DOCX。
 
 ### 复现三份校订样本
 

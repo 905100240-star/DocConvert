@@ -29,7 +29,14 @@ def _value(cell):
     parts = []
     scripts = []
     offset = 0
-    for run in cell.iter(qn("w:r")):
+    # Paragraph boundaries carry content in multi-line scan cells, just
+    # like explicit line breaks in the single-paragraph table writer.
+    for index, run in enumerate(cell.iter(qn("w:p"), qn("w:r"))):
+        if run.tag == qn("w:p"):
+            if index:
+                parts.append("\n")
+                offset += 1
+            continue
         piece = "".join(
             (n.text or "") if n.tag == qn("w:t") else spaces.get(n.tag, "")
             for n in run.iter()

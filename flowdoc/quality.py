@@ -98,6 +98,7 @@ def ordered_body(ir):
 def inspect_docx(path, ir):
     expected = Counter()
     math = []
+    expressions = []
     choice_texts = Counter()
     slots = Counter()
     systems = Counter()
@@ -107,12 +108,21 @@ def inspect_docx(path, ir):
     graphic_labels = 0
     for page in ir["pages"]:
         source = {s["id"]: s["text"].replace("\u00ad", "-") for s in page["source"]}
+        layers = page.get("scan_layers", [])
+        for layer in layers:
+            letters = compact("".join(source[k] for k in layer["ids"]))
+            if letters != compact(layer["alt"]):
+                raise ValueError("Source stamp transcription changed")
+            images += 1
+            graphic_labels += len(letters)
+            evidence += len(letters)
         if page.get("aligned"):
             located = Counter(
                 sid for b in page_blocks(page) for sid in b.get("ids", [])
             )
             located.update(page.get("header_ids", []))
             located.update(page.get("footer_ids", []))
+            located.update(k for layer in layers for k in layer["ids"])
             if located != Counter(s["id"] for s in page["source"]):
                 raise ValueError(
                     f"Source span lost or duplicated during reflow on page {page['number']}"
@@ -164,6 +174,7 @@ def inspect_docx(path, ir):
                 if kind == "text":
                     expected.update(compact(text))
                 if kind == "math":
+                    expressions.append(text)
                     math.append(math_symbols(text))
                     slots.update(re.findall(r"\(▲\)([①-⑳])", text))
                 if kind == "image":
@@ -180,7 +191,10 @@ def inspect_docx(path, ir):
         def nodes(tag):
             return [node for root in roots for node in root.iter(qn(tag))]
 
-        if nodes("w:txbxContent") or nodes("wp:anchor") or nodes("w:vanish"):
+        from .scan_layers import verify_layers
+
+        verify_layers(z, roots, ir)
+        if nodes("w:txbxContent") or nodes("w:vanish"):
             raise ValueError("Floating or hidden content in DOCX")
         text = compact("".join(t.text or "" for t in nodes("w:t")))
         if Counter(text) != expected:
@@ -191,6 +205,9 @@ def inspect_docx(path, ir):
         ]
         if Counter(actual) != Counter(math):
             raise ValueError("IR and DOCX equations differ")
+        from .math_structure import verify_bases
+
+        grouped = verify_bases(nodes("m:oMath"), expressions)
         if images != len(nodes("w:drawing")):
             raise ValueError("IR and DOCX drawings differ")
         body = next(root for root in roots if root.tag == qn("w:document"))
@@ -246,7 +263,9 @@ def inspect_docx(path, ir):
                 if p.get("coverage", {}).get("unresolved")
             ],
             figures=images,
+            source_stamps=sum(len(p.get("scan_layers", [])) for p in ir["pages"]),
             math=len(math),
+            compound_scripts=grouped,
             numbered_slots=slots.total(),
             equation_systems=systems.total(),
             paired_diagrams=choice_texts.total(),
@@ -281,7 +300,13 @@ def inspect_docx(path, ir):
             ),
             recovered_lines=sum(
                 s.get("method")
-                in ("answer_line", "uncovered_line", "det6_line", "form_symbols")
+                in (
+                    "answer_line",
+                    "uncovered_line",
+                    "det6_line",
+                    "det6_bridge",
+                    "form_symbols",
+                )
                 for p in ir["pages"]
                 for s in p["source"]
             ),

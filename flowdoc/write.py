@@ -56,6 +56,8 @@ def space(p, leading, before=0, align="left"):
 
 def equation(p, expr, size, system=None):
     """Small trusted notation: [a/b] fraction, x_{i}^{2}, ∑_{i}^{N}."""
+    from .math_structure import grouped_scripts
+
     math = O("m:oMath")
     ppr = p._p.get_or_add_pPr()
     if ppr.find(qn("w:rPr")) is None:
@@ -69,7 +71,23 @@ def equation(p, expr, size, system=None):
             parent.append(x)
             return x
 
+        groups = grouped_scripts(s)
+        length = len(s)
         while s:
+            at = length - len(s)
+            if at in groups:
+                base, lower, upper, stop = groups[at]
+                obj = child(
+                    parent,
+                    "sSubSup" if lower and upper else "sSub" if lower else "sSup",
+                )
+                node(child(obj, "e"), base)
+                if lower:
+                    node(child(obj, "sub"), lower)
+                if upper:
+                    node(child(obj, "sup"), upper)
+                s = s[stop - at :]
+                continue
             blank = re.match(r"\(▲\)([①-⑳])", s)
             if blank:
                 low = child(parent, "limLow")
@@ -101,6 +119,11 @@ def equation(p, expr, size, system=None):
             else:
                 m = re.search(r"\[[^\[\]/]+/[^\[\]/]+\]|[^\s][_^]\{|\(▲\)[①-⑳]", s[1:])
                 k = m.start() + 1 if m else len(s)
+                if groups:
+                    k = min(
+                        k,
+                        min((start - at for start in groups if start > at), default=k),
+                    )
                 r = child(parent, "r")
                 pr = elem("w:rPr")
                 pr.append(elem("w:rFonts", ascii="Cambria Math", hAnsi="Cambria Math"))
@@ -179,10 +202,22 @@ def render_table(doc, b, width, scale):
     heights = b["heights"]
     ratio = min(1, width / sum(widths))
     t = make_table(doc, [w * ratio for w in widths], len(heights), True)
+    if "grid_left" in b:
+        inset = max(0, min(b["grid_left"], width - sum(widths) * ratio))
+        t.alignment = TA.LEFT
+        t._tbl.tblPr.insert_element_before(
+            elem("w:tblInd", type="dxa", w=round(inset * 20)),
+            "w:tblBorders",
+            "w:tblLayout",
+            "w:tblCellMar",
+        )
     if b.get("repeat_header"):
         t.rows[0]._tr.get_or_add_trPr().append(elem("w:tblHeader"))
+    factor = scale * 0.95
+    if b.get("grid_scale"):
+        factor = min(1, scale / b["grid_scale"])
     for row, h in zip(t.rows, heights):
-        row.height = Pt(max(6, h * scale * 0.95))
+        row.height = Pt(max(6, h * factor))
     # Table.cell() rebuilds the complete logical grid on each lookup.
     # Capture proxies before disjoint merges while all cells are unmerged.
     grid = [row.cells for row in t.rows]
@@ -193,6 +228,28 @@ def render_table(doc, b, width, scale):
             c = c.merge(grid[i + cell["rs"] - 1][j + cell["cs"] - 1])
         p = c.paragraphs[0]
         size = max(5, b["size"] * min(1, ratio) * scale - 0.4)
+        if cell.get("scan_lines"):
+            c.vertical_alignment = VA.TOP
+            leading = size * 1.19
+            cursor = 0
+            for index, line in enumerate(cell["scan_lines"]):
+                if index:
+                    p = c.add_paragraph()
+                target = line["baseline"] * factor - size
+                gap = max(0, target - cursor)
+                space(p, leading, gap)
+                cursor += gap + leading
+                # Offsets are relative to the merged cell edge. Subtract
+                # the same half-side margin used by make_table (twips).
+                left, *stops = [
+                    Pt(max(0, x * ratio - 18 / 20)) for x in line["offsets"]
+                ]
+                pf = p.paragraph_format
+                pf.left_indent = left
+                for stop in stops:
+                    pf.tab_stops.add_tab_stop(stop)
+                font(p.add_run(line["text"]), size, cell.get("bold", False))
+            continue
         space(p, size * 1.19, 0, cell.get("align", "left"))
         if cell.get("expr"):
             equation(p, cell["expr"], size)
@@ -237,6 +294,10 @@ def paragraph(doc):
 def emit(doc, src, b, width, scale, space_scale, gap, *, align_math=False):
     kind = b["kind"]
     if kind == "table":
+        if b.get("method") == "ruled_scan" and isinstance(doc, docx.document.Document):
+            body = doc._element.body
+            if len(body) > 1 and body[-2].tag == qn("w:p") and gap > 0:
+                doc.paragraphs[-1].paragraph_format.space_after = Pt(gap * space_scale)
         render_table(doc, b, width, scale)
         return
     if kind == "panel":
@@ -442,6 +503,8 @@ def running_line(p, page, role):
 
 
 def compile_doc(pdf, ir, path, scales=None):
+    from .scan_layers import emit_layer
+
     d = docx.Document()
     normal = d.styles["Normal"]
     normal.font.name = "Times New Roman"
@@ -453,6 +516,7 @@ def compile_doc(pdf, ir, path, scales=None):
         d.styles[sty].font.color.rgb = RGBColor.from_string("000000")
     for i, pg in enumerate(ir["pages"]):
         src = pdf[i]
+        layers = pg.get("scan_layers", [])
         scale, ss = (scales or {}).get(i, pg.get("scale", [1.0, 1.0]))
         w, h = pg["width"], pg["height"]
         l, t, r, b = pg["margins"]
@@ -524,7 +588,20 @@ def compile_doc(pdf, ir, path, scales=None):
                     elif box and not ir.get("review"):
                         gap = min(32, max(0, box[1] - band["top"] - 3))
                     gap = pg.get("spacing", {}).get(f"{k}.{j}.{index}", gap)
+                    if layers:
+                        prior = len(d._element.body)
                     emit(d, src, obj, c["width"], scale, ss, gap)
+                    if layers:
+                        # A real source stamp follows this sheet's first
+                        # flow object. No spacer paragraph, textbox or image
+                        # of the ordinary body is used.
+                        anchor = d._element.body[prior - 1]
+                        from docx.text.paragraph import Paragraph
+
+                        p = Paragraph(next(anchor.iter(qn("w:p"))), d)
+                        for layer in layers:
+                            emit_layer(p, src, layer)
+                        layers = []
                     last = box
     d.core_properties.title = Path(path).stem
     d.core_properties.author = "FlowDoc"

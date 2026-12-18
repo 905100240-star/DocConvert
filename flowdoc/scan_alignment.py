@@ -339,6 +339,8 @@ def block_height(b, scale, ss):
     if b["kind"] == "figure":
         return h * min(1, scale + 0.025) + 1.7
     if b["kind"] == "table":
+        if b.get("method") == "ruled_scan":
+            return max(h, len(b["heights"]) * b["size"] * 1.19 * scale)
         return max(h * 0.96 * scale, len(b["heights"]) * b["size"] * 1.12 * scale)
     if b["kind"] == "p":
         math = [r for r in b["runs"] if r.get("expr")]
@@ -685,6 +687,9 @@ def align_scans(ir, pdf=None, *, measured=True):
             paragraphs(blocks, origin, width, em, text_units)
             caption_rows(blocks, lookup, em)
             c["blocks"] = blocks
+            for block in blocks:
+                if block.get("method") == "ruled_scan":
+                    block["grid_left"] = max(0, block["box"][0] - origin)
             # Allow enough vertical slack for Word's ending paragraph and footer.
             reserved = max(bottom, (3 if pg.get("footer") else 2) * em)
             before = gaps(blocks, scale, ss, top, pg["height"] - reserved - em)
@@ -702,3 +707,7 @@ def align_scans(ir, pdf=None, *, measured=True):
         ):
             pg["scale"] = [round(scale * 0.94, 4), round(ss * 0.94**1.5, 4)]
             restore_pitch(pg, (scale, ss), em)
+        for col in band["columns"]:
+            for block in col["blocks"]:
+                if block.get("method") == "ruled_scan":
+                    block["grid_scale"] = pg["scale"][0]

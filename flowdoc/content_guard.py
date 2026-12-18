@@ -318,7 +318,9 @@ def account(page, pg, regions, issues):
         r["icon"] for b in blocks for r in b.get("runs", []) if r.get("icon")
     )
     tables = [b["box"] for b in blocks if b["kind"] == "table"]
+    layers = pg.get("scan_layers", [])
     owners = {sid: b["kind"] for b in blocks for sid in b.get("ids", [])}
+    owners.update({k: "figure" for layer in layers for k in layer["ids"]})
     for key in ("header", "footer"):
         owners.update({sid: key for sid in pg.get(key + "_ids", [])})
     text = [
@@ -341,7 +343,11 @@ def account(page, pg, regions, issues):
         if role == "bitmap" and overlap(page.rect, box) > 0.6:
             status = "page_layer"
         elif role == "seal":
-            status = _seal_status(item, figures, gray, z)
+            if any(layer["box"] == box for layer in layers):
+                status = "source_stamp"
+                reasons.add("stamp_review")
+            else:
+                status = _seal_status(item, figures, gray, z)
         elif role != "table" and any(overlap(box, r) > 0.7 for r in figures):
             status = "figure"
         elif role not in _GRAPHIC and any(overlap(box, r) > 0.7 for r in tables):

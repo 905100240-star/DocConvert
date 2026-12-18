@@ -31,6 +31,7 @@ from .review import reviewed_scan
 from .document_context import finalize
 from .scan_math_regions import refine_math
 from .scan_regions import margin_pass
+from .stacked_math import recover as recover_stacked
 from .verify_math import verify_expressions
 from .worked_math import recover_worked
 from .write import compile_doc
@@ -135,6 +136,8 @@ def build(
                     if advisor is not None:
                         advisor.apply(p, spans, layout, models, extra, issues)
                         checkpoint(trace, "paddle_vl", spans)
+                recover_stacked(p, spans, layout, models, issues)
+                checkpoint(trace, "stacked_math", spans)
             else:
                 checkpoint(trace, "text", spans)
         ph = {**hints.get("defaults", {}), **hints.get("pages", {}).get(str(i + 1), {})}

@@ -444,10 +444,19 @@ def plan(page, spans, images, scan, hints, issues, layout=(), models=None):
     if layout and "figures" not in hints:
         figs = graphics(page, layout, spans, images, issues)
     tabs = detect_tables(page, spans, figs, issues) if not scan else []
+    layers = []
+    if scan and models and not hints:
+        from .scan_grid import layered_tables, ruled_tables
+
+        layers = layered_tables(page, layout, spans, figs, tabs, issues)
+    labels = [sid for layer in layers for sid in layer["ids"]]
     if models:
-        model_tables(page, layout, spans, tabs, figs, models, issues)
+        model_tables(page, layout, spans, tabs, figs, models, issues, exclude=labels)
+    if scan and models and not hints:
+        ruled_tables(page, layout, spans, tabs, figs, issues, labels)
     if layout:
-        more_tables(page, layout, spans, tabs, figs, issues)
+        table_spans = [s for s in spans if s["id"] not in labels] if labels else spans
+        more_tables(page, layout, table_spans, tabs, figs, issues)
     if tabs and not hints:
         table_styles(tabs, spans)
     confirmed = []
@@ -472,6 +481,7 @@ def plan(page, spans, images, scan, hints, issues, layout=(), models=None):
         figs = pictures(page, images, spans, tabs, issues)
     objects = tabs[:]
     claimed = {sid for t in tabs for sid in t["ids"]}
+    claimed.update(labels)
     for r in figs:
         if "figures" not in hints and (
             overlap(page.rect, r) > 0.5
@@ -718,6 +728,7 @@ def plan(page, spans, images, scan, hints, issues, layout=(), models=None):
         for sid in b["ids"]
     ] + [s["id"] for s in foot]
     ids.extend(s["id"] for s in head)
+    ids.extend(labels)
     if Counter(ids) != Counter(s["id"] for s in spans):
         raise ValueError(
             f"Not all evidence is owned exactly once on page {page.number + 1}"
@@ -728,6 +739,7 @@ def plan(page, spans, images, scan, hints, issues, layout=(), models=None):
         height=h,
         margins=[left, top, right, bottom],
         sections=sections,
+        scan_layers=layers,
         header=header,
         header_ids=[s["id"] for s in head],
         footer=footer,
