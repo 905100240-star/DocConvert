@@ -140,6 +140,7 @@ def supplement(page, spans, layout, models, issues, regions, *, rescue=False):
     ]
     em = median(sizes) if sizes else 12
     budget = 180 if rescue else 20
+    attempted = {}
     existing = [s["box"] for s in spans] + blocked
     # Use a vectorized intersection test, including the case where a big
     # proposal would swallow an already detected short word.
@@ -202,10 +203,14 @@ def supplement(page, spans, layout, models, issues, regions, *, rescue=False):
             )
             continue
         if not agrees(reads, rescue):
+            attempted[i] = reads
             if len(re.findall("[一-鿿]", t)) >= 3 and reads[0][1] > 0.82:
                 issues.append(
                     dict(
-                        page=page.number + 1, code="coverage_uncertain", box=rounded(r)
+                        page=page.number + 1,
+                        code="coverage_uncertain",
+                        box=rounded(r),
+                        detector="det6",
                     )
                 )
             continue
@@ -215,6 +220,7 @@ def supplement(page, spans, layout, models, issues, regions, *, rescue=False):
             and abs(r.x0 - s["box"][0]) < r.width
             for s in spans
         ):
+            attempted[i] = None  # already rejected as an adjacent duplicate
             continue
         spans.append(
             dict(
@@ -239,3 +245,7 @@ def supplement(page, spans, layout, models, issues, regions, *, rescue=False):
                 detector="det6",
             )
         )
+    if not rescue and budget and isinstance(regions, (list, tuple)):
+        from .scan_rescue import bridge
+
+        bridge(page, spans, layout, models, issues, regions, blocked, attempted, budget)

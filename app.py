@@ -32,7 +32,7 @@ class Window:
         self.unirec = tk.BooleanVar(value=False)
         self.paddle_vl = tk.BooleanVar(value=False)
         self.fit = tk.StringVar(value="none")
-        root.title("FlowDoc 10  ·  PDF 转 Word")
+        root.title("FlowDoc 10.1  ·  PDF 转 Word")
         root.geometry("795x600")
         root.minsize(695, 540)
         root.configure(bg="#f4f6f8")

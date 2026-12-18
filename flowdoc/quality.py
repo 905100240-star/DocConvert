@@ -490,6 +490,16 @@ def fit_pages(pdf, ir, path, *, word=False):
         )
     if best["pages"] == n:
         selected, best = refine(pdf, ir, path, selected, best, history, index, office)
+        from .scan_wrap import recover_wraps
+
+        selected, best = recover_wraps(
+            pdf, ir, path, selected, best, history, index, office
+        )
+        from .scan_width import calibrate_widths
+
+        selected, best = calibrate_widths(
+            pdf, ir, path, selected, best, history, index, office
+        )
     if selected != path:
         os.replace(selected, path)
     ir["quality"]["rendered_pages"] = best["pages"]

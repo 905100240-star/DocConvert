@@ -374,6 +374,68 @@ def gaps(blocks, scale, ss, top, limit):
     return [round(n / ss, 2) for n in before]
 
 
+def restore_pitch(pg, original, em):
+    """Restore scan baselines after direct-output font compression.
+
+    Word scales the spacing too. Track the old planned cursor and offset
+    the accumulated compression only at real, non-overlapping row boundaries.
+    Keep space for an ending mark, a footer and uncertain automatic wraps.
+    """
+    old_scale, old_ss = original
+    scale, ss = pg["scale"]
+    if not (0 < scale < old_scale and 0 < ss < old_ss and em > 0):
+        return
+    _, top, _, bottom = pg["margins"]
+    for j, col in enumerate(pg["sections"][0]["columns"]):
+        blocks = col["blocks"]
+        if not blocks or any(
+            b.get("method") == "vertical_fallback" or "before" in b for b in blocks
+        ):
+            continue
+        keys = [f"0.{j}.{i}" for i in range(len(blocks))]
+        before = [pg["spacing"][k] for k in keys]
+        heights = [block_height(b, scale, ss) for b in blocks]
+        # Reserve one normal line plus a square-root margin for accumulated
+        # height uncertainty in panels, formulas and reflowable paragraphs.
+        uncertain = sum(
+            b["kind"] in {"panel", "table", "math"}
+            or b.get("lines", 1) > 1
+            or bool(b.get("tabs"))
+            or any(r.get("expr") for r in b.get("runs", ()))
+            for b in blocks
+        )
+        reserve = max(bottom, (3 if pg.get("footer") else 2) * em)
+        reserve += em * (1 + uncertain**0.5)
+        room = pg["height"] - reserve - top - sum(heights) - ss * sum(before)
+        if room <= 0:
+            continue
+        debt = 0
+        additions = []
+        for i, (b, gap, height) in enumerate(zip(blocks, before, heights)):
+            debt += (old_ss - ss) * gap
+            # Tables, adjacent or overlapping objects and the first item
+            # cannot reliably take a leading paragraph space.
+            if (
+                i
+                and b["kind"] in {"p", "figure"}
+                and b["box"][1] >= blocks[i - 1]["box"][3]
+            ):
+                additions.append(max(0, debt))
+                debt = min(debt, 0)
+            else:
+                additions.append(0)
+            debt += block_height(b, old_scale, old_ss) - height
+        total = sum(additions)
+        if total > 0:
+            fraction = min(1, room / total)
+            for key, delta in zip(keys, additions):
+                if delta:
+                    pg["spacing"][key] = round(
+                        pg["spacing"][key] + delta * fraction / ss, 2
+                    )
+            pg.setdefault("pitch_restored", {})[str(j)] = round(total * fraction, 2)
+
+
 def label_groups(blocks, lookup, em):
     """Keep short captions beside each drawing when they share the same line."""
     for i in range(len(blocks) - 2, -1, -1):
@@ -639,3 +701,4 @@ def align_scans(ir, pdf=None, *, measured=True):
             )
         ):
             pg["scale"] = [round(scale * 0.94, 4), round(ss * 0.94**1.5, 4)]
+            restore_pitch(pg, (scale, ss), em)

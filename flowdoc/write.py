@@ -381,6 +381,9 @@ def emit(doc, src, b, width, scale, space_scale, gap, *, align_math=False):
                         font(p.add_run("="), size)
                     p.paragraph_format.line_spacing = 1.0
                 elif t:
+                    if "wrap_at" in b and len(runs) == 1 and not b.get("markup"):
+                        k = b["wrap_at"]
+                        t = t[:k] + "\n" + t[k:]
                     run = p.add_run(t)
                     font(
                         run,

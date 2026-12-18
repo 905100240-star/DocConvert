@@ -10,6 +10,7 @@ import numpy as np
 import pymupdf as fitz
 
 from .parse import inside, overlap, rounded, union
+from .embedded_evidence import embedded_evidence
 
 _GRAPHIC = {"image", "chart", "header_image", "footer_image", "seal"}
 _READING = {
@@ -267,12 +268,52 @@ def _missing_lines(ink, em, scale):
     return []
 
 
+def _seal_status(item, figures, gray, z):
+    """Check the union of actual image crops before suppressing table/text ink."""
+    rect = fitz.Rect(item["box"])
+    zoom = fitz.Matrix(z, z)
+    roi = (rect * zoom).irect & fitz.IRect(0, 0, gray.shape[1], gray.shape[0])
+    if roi.is_empty:
+        return "unresolved"
+    x, y, u, v = roi
+    source = gray[y:v, x:u]
+    mask = np.zeros(source.shape, dtype=bool)
+    for b in figures:
+        r = (fitz.Rect(b) * zoom).irect & roi
+        if not r.is_empty:
+            mask[r.y0 - y : r.y1 - y, r.x0 - x : r.x1 - x] = True
+    item["figure_fraction"] = round(float(mask.mean()), 4)
+    if mask.all():
+        return "figure"
+    # Detector boxes may include padding. Test local contrast, not seal colour.
+    # Require foreground in both directions to reject a single thin rule.
+    _, marks = cv2.threshold(source, 0, 1, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    if not marks.any() or marks.all():
+        return "no_distinct_ink"
+    rest = (marks > 0) & ~mask
+    total = int(marks.sum())
+    item["uncovered_ink_fraction"] = round(float(rest.sum()) / total, 4)
+    # Less than one twentieth of the foreground can be edge antialiasing.
+    if rest.sum() * 20 <= total:
+        return "figure"
+    if any(rest.any(axis=i).sum() * 20 <= rest.shape[1 - i] for i in (0, 1)):
+        return "figure" if mask.any() else "no_distinct_ink"
+    item["evidence"] = "partial_graphic" if mask.any() else "missing_graphic"
+    return "unresolved"
+
+
 def account(page, pg, regions, issues):
     """Report independently unclaimed source areas. A match is not OCR truth."""
     from .quality import page_blocks
 
     blocks = list(page_blocks(pg))
-    figures = [v["box"] for v in blocks if v["kind"] == "figure"]
+    figures = []
+    for b in blocks:
+        if b["kind"] == "figure":
+            for part in b.get("clip_parts") or [b["box"]]:
+                r = fitz.Rect(part) & fitz.Rect(b["box"])
+                if not r.is_empty:
+                    figures.append(list(r))
     figures.extend(
         r["icon"] for b in blocks for r in b.get("runs", []) if r.get("icon")
     )
@@ -291,32 +332,37 @@ def account(page, pg, regions, issues):
         for s in text
     ):
         reasons.add("encoding")
+    rect = page.rect
+    z = min(3, 1440 / max(rect.width, rect.height))
+    px = page.get_pixmap(matrix=fitz.Matrix(z, z), colorspace=fitz.csGRAY, alpha=False)
+    gray = np.frombuffer(px.samples, np.uint8).reshape(px.height, px.width)
     for item in regions:
         role, box = item["role"], item["box"]
-        if any(overlap(box, r) > 0.7 for r in figures):
-            status = "figure"
-        elif any(overlap(box, r) > 0.7 for r in tables):
-            status = "table"
-        elif role == "bitmap" and overlap(page.rect, box) > 0.6:
+        if role == "bitmap" and overlap(page.rect, box) > 0.6:
             status = "page_layer"
+        elif role == "seal":
+            status = _seal_status(item, figures, gray, z)
+        elif role != "table" and any(overlap(box, r) > 0.7 for r in figures):
+            status = "figure"
+        elif role not in _GRAPHIC and any(overlap(box, r) > 0.7 for r in tables):
+            status = "table"
         elif (
             role not in _GRAPHIC
             and role != "table"
             and any(inside(s, box) for s in text)
         ):
             status = "text_evidence"
+        elif role == "text" and (proof := embedded_evidence(pg, box, text)):
+            status = "embedded_text_evidence"
+            item["evidence"] = proof
         else:
             status = "unresolved"
+        if status == "unresolved":
             reasons.add(role)
         item["status"] = status
     # Residual foreground also catches missing drawings not proposed by layout.
     # Size and closing window are relative to typical text height.
-    rect = page.rect
-    z = min(3, 1440 / max(rect.width, rect.height))
-    px = page.get_pixmap(matrix=fitz.Matrix(z, z), colorspace=fitz.csGRAY, alpha=False)
-    ink = np.uint8(
-        np.frombuffer(px.samples, np.uint8).reshape(px.height, px.width) < 210
-    )
+    ink = np.uint8(gray < 210)
     orig = int(ink.sum())
     em = max(
         1,
