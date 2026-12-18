@@ -150,6 +150,46 @@ def _name(layer):
     )
 
 
+def _stack(layer, raw):
+    """Only a composited, partially transparent watermark can cover live text."""
+    from .pdf_layers import MAX_FRONT_ALPHA
+
+    if "paint" not in layer:
+        return "1", "0"
+    evidence = layer["paint"]
+    if not isinstance(evidence, dict):
+        raise ValueError("Invalid layer order")
+    ordinal = evidence.get("order")
+    if type(ordinal) is not int or not 1 <= ordinal < 2**32:
+        raise ValueError("Invalid layer order")
+    if layer["kind"] == "signature" and set(evidence) == {"order"}:
+        return "1", str(ordinal)
+    if (
+        layer["kind"] != "watermark"
+        or ordinal != 1
+        or set(evidence) != {"order", "alpha_max", "visible"}
+    ):
+        raise ValueError("Unexpected foreground image")
+    png = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_UNCHANGED)
+    if png is None or png.ndim != 3 or png.shape[2] != 4 or png.dtype != np.uint8:
+        raise ValueError("Missing source transparency")
+    alpha = png[:, :, 3]
+    peak = int(alpha.max())
+    visible = evidence["visible"]
+    active = int(np.count_nonzero(alpha))
+    if (
+        peak != evidence["alpha_max"]
+        or type(visible) is not int
+        or not 0 < visible <= active
+        or active > alpha.size * 0.4
+    ):
+        raise ValueError("Watermark pixels disagree with the source")
+    # A mostly invisible overlay does not license a new mark over all
+    # reflowed body content. Retain it behind text if support is weak.
+    foreground = peak <= MAX_FRONT_ALPHA and visible * 2 >= active
+    return ("0" if foreground else "1"), str(ordinal)
+
+
 def emit_layer(p, src, layer, blobs=None, spans=()):
     if layer["kind"] == "seal":
         result = _separate(src, layer["box"])
@@ -167,14 +207,15 @@ def emit_layer(p, src, layer, blobs=None, spans=()):
         raw = (blobs or {}).get(layer["sha256"])
     if not raw or hashlib.sha256(raw).hexdigest() != layer["sha256"]:
         raise ValueError("Source layer changed before export")
+    behind, height = _stack(layer, raw)
     x, y, w, h = _extent(layer)
     shape = p.add_run().add_picture(BytesIO(raw), width=w, height=h)
     root = shape._inline
     root.tag = qn("wp:anchor")
     for name, value in dict(
         simplePos="0",
-        relativeHeight="0",
-        behindDoc="1",
+        relativeHeight=height,
+        behindDoc=behind,
         locked="1",
         layoutInCell="0",
         allowOverlap="1",
@@ -201,12 +242,67 @@ def emit_layer(p, src, layer, blobs=None, spans=()):
     root.insert(root.index(info), XML("wp:wrapNone"))
 
 
+def _verify_picture(anchor, blip, width, height):
+    """A hash alone cannot reveal a cropped, rotated or faded drawing."""
+
+    def children(parent, *tags):
+        if [node.tag for node in parent] != [qn(name) for name in tags]:
+            raise ValueError("Unexpected layer drawing or effect")
+        return tuple(parent)
+
+    _, pos_h, pos_v, _, _, _, _, graphic = children(
+        anchor,
+        "wp:simplePos",
+        "wp:positionH",
+        "wp:positionV",
+        "wp:extent",
+        "wp:wrapNone",
+        "wp:docPr",
+        "wp:cNvGraphicFramePr",
+        "a:graphic",
+    )
+    for node in (pos_h, pos_v):
+        children(node, "wp:posOffset")
+    (data,) = children(graphic, "a:graphicData")
+    (pic,) = children(data, "pic:pic")
+    props, fill, shape = children(pic, "pic:nvPicPr", "pic:blipFill", "pic:spPr")
+    name, _ = children(props, "pic:cNvPr", "pic:cNvPicPr")
+    img, stretch = children(fill, "a:blip", "a:stretch")
+    (rect,) = children(stretch, "a:fillRect")
+    transform, geometry = children(shape, "a:xfrm", "a:prstGeom")
+    off, ext = children(transform, "a:off", "a:ext")
+    if (
+        name.get("hidden") is not None
+        or img is not blip
+        or len(img)
+        or rect.attrib
+        or transform.attrib
+        or (off.get("x"), off.get("y")) != ("0", "0")
+        or (ext.get("cx"), ext.get("cy")) != (str(width), str(height))
+        or geometry.get("prst") != "rect"
+        or len(geometry)
+    ):
+        raise ValueError("Source picture visibility changed")
+
+
 def verify_layers(archive, roots, ir):
     """Allow only declared source layers. Reject every other anchor."""
     from lxml import etree as ET
     import posixpath
 
-    expected = [layer for p in ir["pages"] for layer in p.get("scan_layers", [])]
+    expected = []
+    for page in ir["pages"]:
+        layers = page.get("scan_layers", [])
+        ordinal = 0
+        for layer in layers:
+            if layer.get("kind") in {"watermark", "signature"}:
+                ordinal += 1
+                if "paint" in layer and (
+                    not isinstance(layer["paint"], dict)
+                    or layer["paint"].get("order") != ordinal
+                ):
+                    raise ValueError("Source layer order changed")
+            expected.append(layer)
     nodes = [(root, node) for root in roots for node in root.iter(qn("wp:anchor"))]
     if len(expected) != len(nodes):
         raise ValueError("Undeclared floating content")
@@ -228,11 +324,15 @@ def verify_layers(archive, roots, ir):
             or root.tag != qn("w:document")
             or anchor.get("locked") != "1"
             or len(list(anchor.iter(qn("pic:pic")))) != 1
-            or anchor.get("behindDoc") != "1"
+            or anchor.get("simplePos") != "0"
+            or anchor.get("layoutInCell") != "0"
+            or anchor.get("allowOverlap") != "1"
+            or anchor.get("hidden") is not None
             or anchor.find(qn("wp:wrapNone")) is None
             or len(blobs) != 1
             or blobs[0].get(qn("r:link")) is not None
             or info is None
+            or info.get("hidden") is not None
             or ext is None
             or info.get("name") != _name(layer)
             or info.get("descr") != layer["alt"]
@@ -248,10 +348,12 @@ def verify_layers(archive, roots, ir):
             ):
                 raise ValueError("Stamp position changed")
         name = media.get(blobs[0].get(qn("r:embed")), "")
-        if (
-            not name.startswith("media/")
-            or posixpath.normpath(name) != name
-            or hashlib.sha256(archive.read("word/" + name)).hexdigest()
-            != layer["sha256"]
-        ):
+        if not name.startswith("media/") or posixpath.normpath(name) != name:
+            raise ValueError("Invalid source image relationship")
+        raw = archive.read("word/" + name)
+        if hashlib.sha256(raw).hexdigest() != layer["sha256"]:
             raise ValueError("Stamp pixels changed")
+        behind, height = _stack(layer, raw)
+        if (anchor.get("behindDoc"), anchor.get("relativeHeight")) != (behind, height):
+            raise ValueError("Layer visibility or order changed")
+        _verify_picture(anchor, blobs[0], w, h)

@@ -363,8 +363,11 @@ class ScanAdvisor:
         self.model = None
         self.failed = False
         self.logs = []
+        self.remaining = 0
+        self._advisory_pages = set()
+        self._advisory_failed = False
 
-    def read(self, page, box, task, kind, em=None):
+    def read(self, page, box, task, kind, em=None, *, advisory=False):
         self.remaining -= 1
         record = dict(
             page=page.number + 1, box=rounded(box), kind=kind, task=task, accepted=False
@@ -373,11 +376,18 @@ class ScanAdvisor:
         try:
             if self.model is None:
                 self.model = LocalVL()
-            result = self.model.read(region_image(page, box, em), task, limit=124)
+            result = self.model.read(
+                region_image(page, box, em), task, limit=24 if advisory else 124
+            )
         except Exception as exc:
-            self.failed = True
+            if advisory:
+                # Optional evidence must not disable the primary recognizer
+                # or discard an existing session used by later pages.
+                self._advisory_failed = True
+            else:
+                self.failed = True
+                self.model = None
             record.update(reason="vl_unavailable", error=type(exc).__name__)
-            self.model = None
             return None, record
         record.update(result)
         if not result["complete"] or not result["text"] or "\ufffd" in result["text"]:
@@ -385,6 +395,19 @@ class ScanAdvisor:
             return None, record
         record["reason"] = "vl_conflict"
         return result["text"], record
+
+    def inline_opinion(self, page, box):
+        """Spend only unused slots after apply(), one per page, two per file."""
+        if (
+            self.failed
+            or self._advisory_failed
+            or self.remaining <= 0
+            or len(self._advisory_pages) >= 2
+            or page.number in self._advisory_pages
+        ):
+            return
+        self._advisory_pages.add(page.number)
+        return self.read(page, box, "formula", "inline_token", advisory=True)
 
     def divisions(self, page, spans, models, blocked):
         for s in spans:

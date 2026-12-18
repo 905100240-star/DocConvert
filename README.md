@@ -2,6 +2,10 @@
 
 FlowDoc · 内网离线 PDF 转 DOCX
 
+**V10.4 自动模式候选版**　[本机运行](output/v10.4/desktop/FlowDoc/FlowDoc.exe) · [离线包](output/v10.4/desktop/FlowDoc-10.4-offline-win-x64.zip) · [SHA-256](output/v10.4/desktop/FlowDoc-10.4-offline-win-x64.zip.sha256) · [逐页对照](output/v10.4/compare.html) · [自动转换文档](output/v10.4/converted/) · [实测和泛化边界](docs/v104.md)
+
+扫描件新增行内脚标与单位复识、单元格数值交叉核验、局部笔画检查、透明水印显色检查和并排图文重排。科学试卷数字保序匹配由 419/447 提升到 432/447，三张表中 59/60 格与参考一致。横向偏差、复杂化学式和宣传页插画仍需核对。
+
 > 本仓库保存源码、测试、依赖清单和模型配置。模型权重、离线安装包、原始文档、样本校订文件和生成结果保留在本地。下文中的 `output/`、`profiles/` 和 `wheels/` 路径指向本地工作目录，克隆仓库后需单独准备相应文件。模型校验值见 [inference.py](flowdoc/inference.py) 和 [layout.py](flowdoc/layout.py)。
 
 **V10.3 自动模式候选版 · 2026-12-18**　[本机启动](output/v10.3/desktop/FlowDoc/FlowDoc.exe) · [内网离线包](output/v10.3/desktop/FlowDoc-10.3-offline-win-x64.zip) · [SHA-256](output/v10.3/desktop/FlowDoc-10.3-offline-win-x64.zip.sha256) · [逐页对照](output/v10.3/compare.html) · [五份 DOCX](output/v10.3/converted/) · [金标准评测与泛化自检](docs/v103.md)

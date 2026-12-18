@@ -111,7 +111,47 @@ def bind_body(blocks, lookup, layout, width):
     return left - 2, width - right - 2
 
 
-def tint(page, b):
+def reverse_colors(rgb):
+    """Look for bright strokes across a continuous darker, saturated field."""
+    if min(rgb.shape[:2]) < 4:
+        return
+    pixels = rgb.astype(np.int16)
+    # Antialiasing in a low-resolution scan mixes glyphs into the field.
+    # Test consistency of the chromatic direction before estimating its tone.
+    chroma = np.ptp(pixels, axis=2)
+    colored = chroma >= 255 / 4
+    if colored.mean() < 0.5:
+        return
+    hues = pixels[colored]
+    chromatic = (hues - hues.min(axis=1, keepdims=True)) / chroma[colored, None]
+    if (
+        np.abs(chromatic - np.median(chromatic, axis=0)).max(axis=1) > 0.2
+    ).mean() > 0.1:
+        # Solid fills may have a distinct outline colour. Require a
+        # majority of pixels to support the same fill in this case.
+        field = np.median(pixels.reshape(-1, 3), axis=0)
+        if (np.abs(pixels - field).max(axis=2) < np.ptp(field) / 4).mean() < 0.5:
+            return
+        hues = hues[np.abs(hues - field).max(axis=1) < np.ptp(field) / 4]
+        if not len(hues):
+            return
+    saturation = np.ptp(hues, axis=1)
+    bg = np.median(hues[saturation >= np.median(saturation)], axis=0)
+    bright = (pixels.min(axis=2) > 255 * 0.85) & (
+        pixels.mean(axis=2) > bg.mean() + 255 / 5
+    )
+    if not 0.035 < bright.mean() < 0.45:
+        return
+    for band in np.array_split(bright, 4, axis=1):
+        if band.mean() < 0.01:
+            return
+    ink = np.median(pixels[bright], axis=0)
+    return "".join(f"{int(c):02X}" for c in bg), int(ink[0]) * 65536 + int(
+        ink[1]
+    ) * 256 + int(ink[2])
+
+
+def tint(page, b, *, reverse_only=False):
     """Transfer only a consistent foreground or background hue. Ignore fringes."""
     if len(b["runs"]) != 1:
         return
@@ -125,6 +165,15 @@ def tint(page, b):
         return
     im = raster(page, r, 3)
     if min(im.shape[:2]) < 3:
+        return
+    # Sample colour statistics with a bounded area, independently of DPI.
+    stride = max(1, int(np.ceil((im.shape[0] * im.shape[1] / 65536) ** 0.5)))
+    reverse = reverse_colors(im[::stride, ::stride])
+    if reverse and not run.get("color"):
+        run["shade"], run["color"] = reverse
+        b["reverse_text"] = True
+        return
+    if reverse_only:
         return
     # Saturation excludes neutral paper, pale shadows and black strokes.
     # Erode single-pixel colour fringes introduced by antialiasing.
@@ -224,5 +273,12 @@ def style_scan(page, sections, spans, layout, issues):
                 and b["box"][2] - b["box"][0] >= 0.4 * page.rect.width
             ):
                 tint(page, b)
+            elif any(
+                d["type"] in ("text", "paragraph_title", "doc_title")
+                and d["score"] >= 0.6
+                and inside(b, d["box"])
+                for d in layout
+            ):
+                tint(page, b, reverse_only=True)
             form_lines(page, b, lookup)
     return margin

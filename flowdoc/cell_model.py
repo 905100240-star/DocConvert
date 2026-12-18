@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 import pymupdf as fitz
 
+from .cell_values import CELL_SCALE, value_checks
 from .evidence import preserves_values
 from .inference import raster
 from .math_scan import infer_expr
@@ -57,7 +58,7 @@ def topology(rects):
 
 
 def crop_ink(page, box):
-    im = raster(page, box, 5)
+    im = raster(page, box, CELL_SCALE)
     gray = cv2.cvtColor(im, cv2.COLOR_RGB2GRAY)
     h, w = gray.shape
     m = np.uint8(gray < 155)
@@ -128,9 +129,8 @@ def reread_cell(page, models, box, items):
             digits = re.sub(r"\D", "", m["expr"])
             if not before or before == digits:
                 return dict(text=digits, method="mfr", **m)
-    if len(items) > 1 or (
-        items and items[0]["confidence"] > 0.995 and before.isdigit()
-    ):
+    # Numeric direction errors require table context and a second recognizer.
+    if len(items) > 1 or before.isdigit():
         return None
     pad = max(3, round(h * 0.14))
     im = cv2.copyMakeBorder(
@@ -143,23 +143,6 @@ def reread_cell(page, models, box, items):
         if score > 0.979 and re.fullmatch(r"[\d.]+|[一-鿿]{2,8}", text):
             return dict(text=text, confidence=score, method="rec6")
         return None
-    if (
-        before.isdigit()
-        and len(before) == len(text)
-        and text.isdigit()
-        and score > 0.996
-    ):
-        # A crop can fix upside-down digits from the OCR orientation classifier.
-        # Require cross-model confirmation before editing numeric evidence.
-        margin = max(2, round(h * 0.06))
-        confirm = cv2.copyMakeBorder(
-            im, margin, margin, margin, margin, cv2.BORDER_CONSTANT, value=(255,) * 3
-        )
-        tex, prob = models.formula(confirm)
-        if prob > 0.84 and re.sub(r"\\(?:bf|mathrm|mathbf)|[{}^\s]", "", tex) == text:
-            return dict(
-                text=text, confidence=score, method="rec6+mfr", confirmation=tex
-            )
     if (
         re.fullmatch("[一-鿿]{3,}", before)
         and len(text) == len(before) + 1
@@ -220,7 +203,9 @@ def propose_table(page, region, models, spans=(), trace=None):
     return kind, boxes, grid
 
 
-def model_tables(page, layout, spans, tabs, figs, models, issues, *, exclude=()):
+def model_tables(
+    page, layout, spans, tabs, figs, models, issues, *, exclude=(), ocr=None
+):
     for index, d in enumerate(layout):
         r = d["box"]
         if d["type"] != "table" or d["score"] < 0.60:
@@ -269,16 +254,29 @@ def model_tables(page, layout, spans, tabs, figs, models, issues, *, exclude=())
             d["cell_repair"] = trace
         cells = []
         em = median(s["size"] for s in items)
-        for (i, j, end, stop), (box, g) in zip(topo, buckets):
-            extra = reread_cell(page, models, box, g) if len(topo) <= 120 else None
+        enabled = len(topo) <= 120
+        checked = value_checks(
+            page, models, ocr, topo, buckets, issues, crop_ink=crop_ink, enabled=enabled
+        )
+        for n, ((i, j, end, stop), (box, g)) in enumerate(zip(topo, buckets)):
+            extra = checked.get(n)
+            # A fraction with exactly the original digits can still recover
+            # its stacked layout. This path cannot replace those digits.
+            if (
+                not extra
+                and enabled
+                and (n not in checked or (len(g) == 1 and g[0]["text"].isdecimal()))
+            ):
+                extra = reread_cell(page, models, box, g)
             if extra:
+                anchor = g[0] if checked.get(n) else {}
                 new = dict(
                     id=f"{page.number + 1}:cell{index}.{i}.{j}",
-                    box=box,
+                    box=anchor.get("box", box),
                     source="ocr",
                     initial=g,
-                    y=box[-1] - 1,
-                    size=em,
+                    y=anchor.get("y", box[-1] - 1),
+                    size=anchor.get("size", em),
                     vertical=False,
                     **extra,
                 )

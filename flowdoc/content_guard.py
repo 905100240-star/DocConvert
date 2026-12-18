@@ -302,7 +302,7 @@ def _seal_status(item, figures, gray, z):
     return "unresolved"
 
 
-def account(page, pg, regions, issues):
+def account(page, pg, regions, issues, *, detections=()):
     """Report independently unclaimed source areas. A match is not OCR truth."""
     from .quality import page_blocks
 
@@ -404,7 +404,12 @@ def account(page, pg, regions, issues):
             residual = _missing_lines(ink, em, z)
     if residual:
         reasons.add("unassigned_ink")
+    from .coverage_detail import inspect_inside
+
+    details = inspect_inside(pg, blocks, issues, owners, gray, z, detections)
+    reasons.update(d["reason"] for d in details)
     pg["coverage"] = {
+        "details": details,
         "regions": regions,
         "source_owners": owners,
         "unresolved": sorted(reasons),

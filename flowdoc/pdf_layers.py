@@ -20,6 +20,22 @@ _MARK = re.compile(
 )
 
 KINDS = {"signature", "watermark"}
+# A foreground appearance must leave the underlying document responsible
+# for at least half of every output pixel. Darker marks remain behind text.
+MAX_FRONT_ALPHA = 255 // 2
+
+
+def same_appearances(observed, declared):
+    """Older IR records contained the image hash but no stacking evidence.
+
+    Permit only an entirely legacy inventory to omit this field. Those
+    objects retain their original background-only export behaviour.
+    """
+    if not any("paint" in layer for layer in declared):
+        observed = [
+            {k: v for k, v in layer.items() if k != "paint"} for layer in observed
+        ]
+    return observed == declared
 
 
 def _record(kind, box, raw, description):
@@ -36,7 +52,11 @@ def _signatures(page, widgets):
     """Keep the actual visible appearance, never the signature value or certificate."""
     layers = []
     blobs = {}
-    for w in widgets:
+    # PDF widgets are painted in the page's annotation-array order. Never
+    # assign an order if the iterator leaves out, or reorders, annotations.
+    if [item[0] for item in page.annot_xrefs()] != [w.xref for w in widgets]:
+        return
+    for order, w in enumerate(widgets, 1):
         if w.field_type != fitz.PDF_WIDGET_TYPE_SIGNATURE or not w.is_signed:
             return
         doc = page.parent
@@ -65,6 +85,7 @@ def _signatures(page, widgets):
             return
         raw = pix.tobytes("png")
         layer = _record("signature", r, raw, description)
+        layer["paint"] = {"order": order}
         blobs[layer["sha256"]] = raw
         layers.append(layer)
     return layers, blobs
@@ -114,7 +135,45 @@ def _set_stream(page, data):
     return doc.reload_page(page)
 
 
-def _split_mark(work, body, mark):
+def _composite(original, clean, pix, rect, z):
+    """Compare actual PDF pixels with source-over compositing in drawing order.
+
+    MuPDF's alpha pixmap is premultiplied. Its rasterizer and the integer
+    source-over sum may differ by two channel levels from 8-bit rounding.
+    A different blend mode, invisible mark or mismatched clip must not be
+    promoted to the foreground. Do not store a crop of the underlying text.
+    """
+
+    def pixels(page):
+        rendered = page.get_pixmap(
+            matrix=fitz.Matrix(z, z), clip=rect, colorspace=fitz.csRGB, alpha=False
+        )
+        if rendered.irect != pix.irect:
+            raise ValueError("Layer clip differs from the source")
+        return np.frombuffer(rendered.samples, np.uint8).reshape(
+            pix.height, pix.width, 3
+        )
+
+    front = np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width, 4)
+    source, base = pixels(original), pixels(clean)
+    visible = 0
+    # Bound temporary arithmetic arrays independently of page dimensions.
+    for start in range(0, pix.height, 128):
+        rows = slice(start, start + 128)
+        top = front[rows]
+        under = base[rows].astype(np.int16)
+        result = source[rows].astype(np.int16)
+        weight = (255 - top[:, :, 3:]).astype(np.uint16)
+        mixed = top[:, :, :3] + ((under.astype(np.uint16) * weight + 127) // 255)
+        if np.any(np.abs(mixed.astype(np.int16) - result) > 2):
+            return
+        visible += int(np.count_nonzero(np.any(np.abs(under - result) > 2, axis=2)))
+    if not visible:
+        return
+    return {"order": 1, "alpha_max": int(front[:, :, 3].max()), "visible": visible}
+
+
+def _split_mark(original, work, body, mark):
     overlay = _set_stream(work[0], mark)
     ops = overlay.get_bboxlog()
     if not ops or any(op[0] not in {"fill-text", "stroke-text"} for op in ops):
@@ -136,7 +195,9 @@ def _split_mark(work, body, mark):
     if rect.is_empty or overlap(overlay.rect, rect) > 0.45:
         return
     z = min(3, 1800 / max(rect.width, rect.height))
-    pix = overlay.get_pixmap(matrix=fitz.Matrix(z, z), clip=rect, alpha=True)
+    pix = overlay.get_pixmap(
+        matrix=fitz.Matrix(z, z), clip=rect, alpha=True, colorspace=fitz.csRGB
+    )
     alpha = np.frombuffer(pix.samples, np.uint8)[3::4]
     if not alpha.size or not alpha.any() or (alpha > 0).mean() > 0.4:
         return
@@ -145,6 +206,10 @@ def _split_mark(work, body, mark):
     clean = _set_stream(overlay, body)
     if clean.get_text().strip() or len(clean.get_image_info()) != 1:
         return
+    paint = _composite(original, clean, pix, rect, z)
+    if not paint:
+        return
+    layer["paint"] = paint
     return clean, [layer], {layer["sha256"]: raw}
 
 
@@ -186,7 +251,7 @@ def separate(page):
             if list(clean.widgets()):
                 return empty
         else:
-            result = _split_mark(work, *mark)
+            result = _split_mark(page, work, *mark)
             if not result:
                 return empty
             clean, layers, blobs = result

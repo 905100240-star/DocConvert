@@ -159,6 +159,12 @@ def build(
 
                 recover_blanks(p, spans, layout, issues)
                 checkpoint(trace, "scan_blanks", spans)
+                from .inline_tokens import recover_inline_tokens
+
+                trace["inline_tokens"] = recover_inline_tokens(
+                    p, layout, spans, models, issues, extra, advisor=advisor
+                )
+                checkpoint(trace, "inline_tokens", spans)
             else:
                 checkpoint(trace, "text", spans)
         ph = {**hints.get("defaults", {}), **hints.get("pages", {}).get(str(i + 1), {})}
@@ -177,6 +183,7 @@ def build(
                 layout,
                 models,
                 isolated_codes=isolated_codes,
+                ocr=ocr,
             )
         if trace is not None:
             checkpoint(trace, "layout", spans)
@@ -189,7 +196,7 @@ def build(
                 dict(code="pdf_appearance", page=i + 1, objects=len(overlays))
             )
         if models:
-            account(p, page, source_regions, issues)
+            account(p, page, source_regions, issues, detections=regions or ())
         if regions is not None:
             page["det6_regions"] = len(regions)
         pages.append(page)

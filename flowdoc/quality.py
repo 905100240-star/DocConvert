@@ -320,6 +320,16 @@ def inspect_docx(path, ir):
                 for s in p["source"]
             ),
             checked_source_chars=evidence,
+            inline_tokens=sum(
+                p.get("evidence", {}).get("inline_tokens", {}).get("accepted", 0)
+                for p in ir["pages"]
+            ),
+            confirmed_cells=sum(
+                t["code"] == "cell_value_consensus" for t in ir.get("issues", [])
+            ),
+            review_regions=sum(
+                len(p.get("coverage", {}).get("details", [])) for p in ir["pages"]
+            ),
             graphic_label_chars=graphic_labels,
             recovered_glyphs=sum(
                 bool(s.get("recovered")) for p in ir["pages"] for s in p["source"]
@@ -534,6 +544,17 @@ def fit_pages(pdf, ir, path, *, word=False):
         selected, best = calibrate_widths(
             pdf, ir, path, selected, best, history, index, office
         )
+        from .native_spacing import calibrate_native
+
+        selected, best = calibrate_native(
+            pdf, ir, path, selected, best, history, index, office
+        )
+    if any(
+        l["kind"] == "watermark" for p in ir["pages"] for l in p.get("scan_layers", [])
+    ):
+        from .visible_layers import check_visibility
+
+        check_visibility(ir, selected, selected.with_suffix(".pdf"))
     if selected != path:
         os.replace(selected, path)
     ir["quality"]["rendered_pages"] = best["pages"]

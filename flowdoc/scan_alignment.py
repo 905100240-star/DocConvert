@@ -286,6 +286,13 @@ def line_style(b, left, width, em, scale):
             size = min(
                 size, max(0.74 * em, (available - 1) / text_units(text) / scale - 0.12)
             )
+    if b.get("reverse_text") and not math and not b.get("tabs") and height > em * 2:
+        # Display typography may exceed the OCR body's size cap. Bound the
+        # expansion by both the observed glyph height and available advance.
+        from .scan_style import cells
+
+        advance = min(u - x, width - offset) / max(1, cells(text))
+        size = max(size, min(height / 1.3, advance / scale))
     b.update(
         size=round(size, 2),
         indent=0,
@@ -332,6 +339,18 @@ def keep_edges(b, left, width, em, scale):
 
 def block_height(b, scale, ss):
     if b["kind"] == "panel":
+        if b.get("method") in ("stacked_drawings", "staggered_drawings"):
+            return max(
+                sum(block_height(v, scale, ss) for v in cell)
+                + ss
+                * sum(
+                    max(0, v["box"][1] - y)
+                    for v, y in zip(
+                        cell, [b["box"][1]] + [o["box"][3] for o in cell[:-1]]
+                    )
+                )
+                for cell in b["rows"][0]
+            )
         return sum(
             max(sum(block_height(v, scale, ss) for v in group) for group in row)
             for row in b["rows"]
@@ -358,6 +377,59 @@ def block_height(b, scale, ss):
             return max(h, b["size"] * max(1.14, lines)) * scale
         return max(b["size"] * scale * 1.08, b["leading"] * ss) * b.get("lines", 1)
     return h
+
+
+def panel_pitch(panel, scale, ss):
+    """Restore gaps between text beside a taller drawing, without growing the row."""
+    if (
+        panel.get("method")
+        or not panel.get("placed")
+        or len(panel["rows"]) != 1
+        or ss <= 0
+    ):
+        return
+    cells = panel["rows"][0]
+    drawings = [c[0] for c in cells if len(c) == 1 and c[0]["kind"] == "figure"]
+    if (
+        len(drawings) != 1
+        or len(cells) != 2
+        or not all(cells)
+        or drawings[0].get("choice")
+    ):
+        return
+    text = next(c for c in cells if c[0] is not drawings[0])
+    if len(text) < 2 or any(
+        b["kind"] != "p"
+        or b.get("before") is not None
+        or b.get("tabs")
+        or any(r.get("expr") or r.get("icon") for r in b["runs"])
+        for b in text
+    ):
+        return
+    image = drawings[0]
+    left, top, right, bottom = union(text)
+    x, y, u, v = image["box"]
+    if (x < right and u > left) or min(bottom, v) - max(top, y) < (bottom - top) / 2:
+        return
+    heights = [block_height(b, scale, ss) for b in text]
+    # Reserve one line of tolerance for wrapping and the cell's last mark.
+    room = (
+        block_height(image, scale, ss)
+        - sum(heights)
+        - median(b["size"] for b in text) * scale
+    )
+    if room <= 0:
+        return
+    gaps = []
+    for a, b, h in zip(text, text[1:], heights):
+        if b["box"][1] < a["box"][3]:
+            return
+        gaps.append(max(0, b["box"][1] - a["box"][1] - h))
+    if sum(gaps) > 0:
+        fraction = min(1, room / sum(gaps))
+        for b, gap in zip(text[1:], gaps):
+            b["before"] = round(gap * fraction / ss, 2)
+        panel["restored_gaps"] = round(fraction * sum(gaps), 2)
 
 
 def gaps(blocks, scale, ss, top, limit):
@@ -654,7 +726,19 @@ def align_scans(ir, pdf=None, *, measured=True):
                 em,
                 width,
             )
-            blocks = list(scan_neighbors(c["blocks"]))
+            from .scan_bands import arrange
+
+            blocks = list(
+                scan_neighbors(
+                    arrange(
+                        c["blocks"],
+                        lookup,
+                        pg.get("layout", []),
+                        em,
+                        pdf[pg["number"] - 1] if pdf is not None else None,
+                    )
+                )
+            )
             label_groups(blocks, lookup, em)
             for i, v in enumerate(blocks):
                 for item in leaves(v):
@@ -687,6 +771,9 @@ def align_scans(ir, pdf=None, *, measured=True):
                     line_style(b, origin, width, em, scale)
             paragraphs(blocks, origin, width, em, text_units)
             caption_rows(blocks, lookup, em)
+            for block in blocks:
+                if block["kind"] == "panel":
+                    panel_pitch(block, scale, ss)
             c["blocks"] = blocks
             for block in blocks:
                 if block.get("method") == "ruled_scan":

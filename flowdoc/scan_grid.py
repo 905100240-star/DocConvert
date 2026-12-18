@@ -257,6 +257,7 @@ def table_from_grid(page, region, spans):
                 c=j,
                 rs=t - i,
                 cs=k - j,
+                box=rect,
                 text="\n".join(linestring(group) for group in rows),
                 ids=[s["id"] for s in g],
             )

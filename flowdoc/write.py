@@ -316,7 +316,9 @@ def emit(doc, src, b, width, scale, space_scale, gap, *, align_math=False):
         )
         for row, values in zip(t.rows, b["rows"]):
             for j, (cell, items) in enumerate(zip(row.cells, values)):
-                side_by_side = b.get("method") == "parallel_drawings"
+                side_by_side = b.get("method") in (
+                    "parallel_drawings", "stacked_drawings", "staggered_drawings"
+                )
                 if side_by_side:
                     cell.vertical_alignment = VA.TOP
                     last_bottom = b["box"][1]
@@ -549,13 +551,13 @@ def compile_doc(pdf, ir, path, scales=None):
     for i, pg in enumerate(ir["pages"]):
         src = pdf[i]
         layers = pg.get("scan_layers", [])
-        from .pdf_layers import KINDS, separate
+        from .pdf_layers import KINDS, same_appearances, separate
 
         declared = [l for l in layers if l["kind"] in KINDS]
         blobs = {}
         if declared:
             src, scratch, observed, blobs = separate(src)
-            if observed != declared:
+            if not same_appearances(observed, declared):
                 raise ValueError("PDF appearance inventory changed")
         scale, ss = (scales or {}).get(i, pg.get("scale", [1.0, 1.0]))
         w, h = pg["width"], pg["height"]

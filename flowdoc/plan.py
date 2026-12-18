@@ -118,6 +118,14 @@ def para(rows, width, left, body_size):
                     pos = symbol_at + len(mark)
                 if pos < len(t):
                     runs.append(dict(attrs, text=t[pos:]))
+            elif s.get("method") == "inline_tokens":
+                # The gap belongs to this line, outside the equation itself.
+                if len(t) > len(s["text"]):
+                    runs.append(dict(attrs, text=t[: len(t) - len(s["text"])]))
+                for part in s["parts"]:
+                    runs.append(
+                        {**attrs, **part, "text": part["text"].replace("\u00ad", "-")}
+                    )
             elif s.get("method") in (
                 "mixed_powers",
                 "inline_algebra",
@@ -435,6 +443,7 @@ def plan(
     models=None,
     *,
     isolated_codes=(),
+    ocr=None,
 ):
     w, h = page.rect.width, page.rect.height
     body = mode(
@@ -506,7 +515,9 @@ def plan(
             )
     labels = [sid for layer in layers for sid in layer["ids"]]
     if models:
-        model_tables(page, layout, spans, tabs, figs, models, issues, exclude=labels)
+        model_tables(
+            page, layout, spans, tabs, figs, models, issues, exclude=labels, ocr=ocr
+        )
     if scan and models and not hints:
         ruled_tables(page, layout, spans, tabs, figs, issues, labels)
     if layout:

@@ -32,7 +32,7 @@ class Window:
         self.unirec = tk.BooleanVar(value=False)
         self.paddle_vl = tk.BooleanVar(value=False)
         self.fit = tk.StringVar(value="none")
-        root.title("FlowDoc 10.3  ·  PDF 转 Word")
+        root.title("FlowDoc 10.4  ·  PDF 转 Word")
         root.geometry("795x600")
         root.minsize(695, 540)
         root.configure(bg="#f4f6f8")
@@ -252,14 +252,41 @@ class Window:
                     info += "\n存在未核实的原稿区域，涉及页码 " + ", ".join(
                         map(str, q["coverage_review"])
                     )
+                if q.get("inline_tokens"):
+                    info += (
+                        f"\n局部核验后写入 {q['inline_tokens']} 处行内符号或上下标。"
+                    )
+                if q.get("confirmed_cells"):
+                    info += f"\n双路复识修正 {q['confirmed_cells']} 个单元格。"
+                if q.get("layer_visibility"):
+                    visibility = q["layer_visibility"]
+                    info += f"\n回渲水印确认可见 {visibility['visible']}/{visibility['total']}。"
+                    if visibility["review_pages"]:
+                        status = "已生成，内容待核验"
+                for page in result["pages"]:
+                    details = page.get("coverage", {}).get("details", [])
+                    if not details:
+                        continue
+                    cells = sorted(
+                        {
+                            (d["row"] + 1, d["column"] + 1)
+                            for d in details
+                            if "row" in d and "column" in d
+                        }
+                    )
+                    info += f"\n原稿第 {page['number']} 页有 {len(details)} 处数值、符号或残余笔画待核对。"
+                    if cells:
+                        info += (
+                            " 表格位置按原网格计，"
+                            + "、".join(f"第{r}行第{c}列" for r, c in cells)
+                            + "。"
+                        )
                 if unirec:
                     calls = result["specialist_calls"].get(
                         "unirec/unirec_encoder.onnx", 0
                     )
                     accepted = sum(i.get("reason") == "unirec" for i in issues)
-                    info += (
-                        f"\nUniRec 复识 {calls} 次，通过交叉核对并采用 {accepted} 行。"
-                    )
+                    info += f"\nUniRec 复识 {calls} 次，其中整行采纳 {accepted} 行。"
                 if paddle_vl:
                     report = result["paddle_vl"]
                     info += f"\nPaddleOCR-VL 检查 {report['calls']} 处，采纳 {report['accepted']} 处，识别耗时 {report['recognition_s']:.1f} 秒。"
@@ -301,6 +328,7 @@ class Window:
                     ),
                     ({"diagram_annotation"}, "部分标注随插图保留"),
                     ({"detector_missing"}, "第二路文字检测模型未安装"),
+                    ({"layer_visibility_review"}, "水印可见性待核对"),
                     ({"coverage_uncertain", "coverage_limit"}, "原稿可能有未识别区域"),
                     (
                         {"recovered_line", "verified_math", "margin_strip"},
