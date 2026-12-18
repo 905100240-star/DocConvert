@@ -172,6 +172,12 @@ def consensus(pages):
 
 
 def finalize(ir, pdf, *, measured):
+    if not ir.get("review") and pdf is not None:
+        from .native_flow import regular_flow
+
+        for pg in ir["pages"]:
+            if not pg.get("scan") and pg.get("sections"):
+                regular_flow(pg, pdf[pg["number"] - 1])
     prepare = prepare_table_scripts(ir)
     align_scans(ir, pdf, measured=measured)
     if not ir.get("review"):

@@ -4,6 +4,10 @@ FlowDoc · 内网离线 PDF 转 DOCX
 
 > 本仓库保存源码、测试、依赖清单和模型配置。模型权重、离线安装包、原始文档、样本校订文件和生成结果保留在本地。下文中的 `output/`、`profiles/` 和 `wheels/` 路径指向本地工作目录，克隆仓库后需单独准备相应文件。模型校验值见 [inference.py](flowdoc/inference.py) 和 [layout.py](flowdoc/layout.py)。
 
+**V10.3 自动模式候选版 · 2026-12-18**　[本机启动](output/v10.3/desktop/FlowDoc/FlowDoc.exe) · [内网离线包](output/v10.3/desktop/FlowDoc-10.3-offline-win-x64.zip) · [SHA-256](output/v10.3/desktop/FlowDoc-10.3-offline-win-x64.zip.sha256) · [逐页对照](output/v10.3/compare.html) · [五份 DOCX](output/v10.3/converted/) · [金标准评测与泛化自检](docs/v103.md)
+
+新增签名外观与水印分离、跨章手写墨迹保护、填写横线、实心填空符号和二维码识别，改进单栏基线与并排图文排版。新增协议与科学试卷分别回渲为 7 页和 11 页。相对 GPT 金标准，协议严格正文匹配 4062 / 4062，试卷规范化正文保序匹配 6551 / 6657。请复核签字、上下标和海报附页。单独运行 [gold_audit](tools/gold_audit.py) 可对照任意两份 DOCX，转换引擎不读取金标准。
+
 **V10.2 扫描件自动模式候选版 · 2026-12-18**　[本机启动](output/v10.2/desktop/FlowDoc/FlowDoc.exe) · [内网离线包](output/v10.2/desktop/FlowDoc-10.2-offline-win-x64.zip) · [SHA-256](output/v10.2/desktop/FlowDoc-10.2-offline-win-x64.zip.sha256) · [五份自动转换结果](output/v10.2/converted/) · [泛化检查、评测和局限](docs/v102.md)
 
 本版新增合并单元格和短表头分隔线识别、大单元格多行排版、叠印图章分离、分式交叉复识和复合底数校验。只对符合条件的源图章使用置于文字下方的透明图片。5 份示例共 7 页，Word 回渲页数一致。仍需核对签名、印色和复杂公式。30 页数学册复用原识别回放，94 处复合底数通过结构检查，公式精确匹配仍为 209/251。
@@ -124,7 +128,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe app.py
 ```
 
-当前源码环境另有 PyInstaller 6.22.3。`tools\build.ps1` 用于开发者重建 EXE，重建会替换对应版本的桌面程序目录。默认输出到 `output/v10.2-core`，加 `-UniRec` 输出到 `output/v10.2-unirec`，加 `-PaddleVL` 输出到 `output/v10.2`。打包工具不属于运行时依赖，离线安装锁文件仅用于运行程序。发布包与普通自动转换均不读取 GPT、WPS 或其他参考 DOCX。
+当前源码环境另有 PyInstaller 6.22.3。`tools\build.ps1` 用于开发者重建 EXE，重建会替换对应版本的桌面程序目录。默认输出到 `output/v10.3-core`，加 `-UniRec` 输出到 `output/v10.3-unirec`，加 `-PaddleVL` 输出到 `output/v10.3`。打包工具不属于运行时依赖，离线安装锁文件仅用于运行程序。发布包与普通自动转换均不读取 GPT、WPS 或其他参考 DOCX。
 
 ### 复现三份校订样本
 

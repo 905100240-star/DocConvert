@@ -102,6 +102,7 @@ def split_line(b, lookup, em, width):
             "numbered_slots",
             "worked_math",
             "form_symbols",
+            "scan_blank",
         )
         for v in items
     ):
@@ -657,7 +658,7 @@ def align_scans(ir, pdf=None, *, measured=True):
             label_groups(blocks, lookup, em)
             for i, v in enumerate(blocks):
                 for item in leaves(v):
-                    if item["kind"] == "figure":
+                    if item["kind"] == "figure" and not item.get("source_code"):
                         include_labels(item, lookup, pg)
                 if (
                     v.get("method") == "fields"

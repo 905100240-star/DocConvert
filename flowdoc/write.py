@@ -316,7 +316,17 @@ def emit(doc, src, b, width, scale, space_scale, gap, *, align_math=False):
         )
         for row, values in zip(t.rows, b["rows"]):
             for j, (cell, items) in enumerate(zip(row.cells, values)):
+                side_by_side = b.get("method") == "parallel_drawings"
+                if side_by_side:
+                    cell.vertical_alignment = VA.TOP
+                    last_bottom = b["box"][1]
                 for v in items:
+                    inset = 0
+                    if side_by_side:
+                        # Position within the shared band. Other panel kinds
+                        # retain their existing vertical alignment.
+                        inset = max(0, v["box"][1] - last_bottom)
+                        last_bottom = v["box"][3]
                     emit(
                         cell,
                         src,
@@ -324,7 +334,7 @@ def emit(doc, src, b, width, scale, space_scale, gap, *, align_math=False):
                         sizes[j] - (0.1 if placed else 2),
                         scale,
                         space_scale,
-                        0,
+                        inset,
                         align_math=placed
                         and b.get("method") in ("formula_grid", "exercise_row"),
                     )
@@ -362,8 +372,12 @@ def emit(doc, src, b, width, scale, space_scale, gap, *, align_math=False):
         else:
             space(p, 12, min(5, gap) * space_scale, "center")
         p.paragraph_format.line_spacing = 1.0
+        from .scan_codes import picture as code_picture
+
         pic = p.add_run().add_picture(
-            picture(
+            code_picture(src, box)
+            if b.get("source_code")
+            else picture(
                 src,
                 box,
                 b.get("clip_parts"),
@@ -445,6 +459,19 @@ def emit(doc, src, b, width, scale, space_scale, gap, *, align_math=False):
                     if "wrap_at" in b and len(runs) == 1 and not b.get("markup"):
                         k = b["wrap_at"]
                         t = t[:k] + "\n" + t[k:]
+                    if r.get("field_stop"):
+                        from docx.enum.text import WD_TAB_LEADER
+
+                        pf = p.paragraph_format
+                        pf.tab_stops.add_tab_stop(
+                            Pt(r["field_stop"]),
+                            leader=WD_TAB_LEADER.LINES
+                            if r.get("underline")
+                            else WD_TAB_LEADER.SPACES,
+                        )
+                        run = p.add_run("\t")
+                        font(run, size)
+                        continue
                     run = p.add_run(t)
                     font(
                         run,
@@ -457,7 +484,12 @@ def emit(doc, src, b, width, scale, space_scale, gap, *, align_math=False):
                     )
                     if r.get("underline"):
                         run.underline = True
-                    if b.get("tracking"):
+                    if r.get("field_width"):
+                        spacing = max(-0.8 * size, r["field_width"] * scale - size)
+                        run._r.get_or_add_rPr().insert_element_before(
+                            elem("w:spacing", val=round(spacing * 20)), "w:sz"
+                        )
+                    elif b.get("tracking"):
                         run._r.get_or_add_rPr().insert_element_before(
                             elem("w:spacing", val=round(20 * b["tracking"])), "w:sz"
                         )
@@ -517,6 +549,14 @@ def compile_doc(pdf, ir, path, scales=None):
     for i, pg in enumerate(ir["pages"]):
         src = pdf[i]
         layers = pg.get("scan_layers", [])
+        from .pdf_layers import KINDS, separate
+
+        declared = [l for l in layers if l["kind"] in KINDS]
+        blobs = {}
+        if declared:
+            src, scratch, observed, blobs = separate(src)
+            if observed != declared:
+                raise ValueError("PDF appearance inventory changed")
         scale, ss = (scales or {}).get(i, pg.get("scale", [1.0, 1.0]))
         w, h = pg["width"], pg["height"]
         l, t, r, b = pg["margins"]
@@ -567,7 +607,11 @@ def compile_doc(pdf, ir, path, scales=None):
                     running_line(hp, pg, "header")
                 sec.footer.is_linked_to_previous = False
                 p = sec.footer.paragraphs[0]
-                running_line(p, pg, "footer")
+                if pg.get("native_flow") and not pg.get("footer"):
+                    space(p, 1)
+                    sec.footer_distance = Pt(1)
+                else:
+                    running_line(p, pg, "footer")
             for j, c in enumerate(band["columns"]):
                 if j:
                     p = d.add_paragraph()
@@ -592,7 +636,7 @@ def compile_doc(pdf, ir, path, scales=None):
                         prior = len(d._element.body)
                     emit(d, src, obj, c["width"], scale, ss, gap)
                     if layers:
-                        # A real source stamp follows this sheet's first
+                        # A source graphic follows this sheet's first
                         # flow object. No spacer paragraph, textbox or image
                         # of the ordinary body is used.
                         anchor = d._element.body[prior - 1]
@@ -600,12 +644,67 @@ def compile_doc(pdf, ir, path, scales=None):
 
                         p = Paragraph(next(anchor.iter(qn("w:p"))), d)
                         for layer in layers:
-                            emit_layer(p, src, layer)
+                            emit_layer(p, src, layer, blobs, pg["source"])
                         layers = []
                     last = box
+        if layers:
+            # A signed page may contain only a stamp and no printed body.
+            p = d.add_paragraph()
+            space(p, 1)
+            for layer in layers:
+                emit_layer(p, src, layer, blobs, pg["source"])
     d.core_properties.title = Path(path).stem
     d.core_properties.author = "FlowDoc"
     d.save(path)
+
+
+def _parallel_drawings(group):
+    """A contiguous text band beside several independent tall illustrations."""
+    from .parse import union
+    from statistics import median
+
+    pictures = sorted(
+        (v for v in group if v["kind"] == "figure"), key=lambda v: v["box"][0]
+    )
+    text = [v for v in group if v["kind"] == "p"]
+    if len(pictures) < 2 or len(text) < 2 or len(text) + len(pictures) != len(group):
+        return
+    if any(p.get("choice") or p.get("width") for p in pictures):
+        return
+    if any(p.get("lines") != 1 or not p.get("size") for p in text):
+        return
+    em = median(p["size"] for p in text)
+    l, t, r, u = union(text)
+    if u - t < 2 * em or r - l < 3 * em:
+        return
+    for a, b in zip(pictures, pictures[1:]):
+        if a["box"][2] > b["box"][0]:
+            return
+    top = max(p["box"][1] for p in pictures)
+    bottom = min(p["box"][3] for p in pictures)
+    # The illustrations share one vertical band, with real horizontal
+    # separation from all lines of the neighbouring paragraph.
+    if min(bottom, u) - max(top, t) < 0.55 * max(
+        u - t, max(p["box"][3] - p["box"][1] for p in pictures)
+    ):
+        return
+    if any(b["box"][1] < a["box"][3] - em * 0.3 for a, b in zip(text, text[1:])):
+        return
+    cells = [[p] for p in pictures]
+    if pictures[0]["box"][0] - r > em * 0.25:
+        cells.insert(0, text)
+    elif l - pictures[-1]["box"][2] > em * 0.25:
+        cells.append(text)
+    else:
+        return
+    widths = [union(c)[2] - union(c)[0] for c in cells]
+    return dict(
+        kind="panel",
+        box=union(group),
+        widths=widths,
+        rows=[cells],
+        method="parallel_drawings",
+    )
 
 
 def scan_neighbors(blocks):
@@ -621,6 +720,9 @@ def scan_neighbors(blocks):
             groups.append([])
         groups[-1].append(block)
     for group in groups:
+        if paired := _parallel_drawings(group):
+            yield paired
+            continue
         for pivot in sorted(group, key=lambda v: v["box"][1] - v["box"][3]):
             if pivot["kind"] not in ("table", "figure") or len(group) < 2:
                 continue

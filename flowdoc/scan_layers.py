@@ -137,12 +137,38 @@ def _extent(layer):
     return tuple(int(Pt(k)) for k in (x, y, u - x, v - y))
 
 
-def emit_layer(p, src, layer):
-    result = _separate(src, layer["box"])
-    if not result or hashlib.sha256(result[0]).hexdigest() != layer["sha256"]:
-        raise ValueError("Source stamp changed before export")
+def _name(layer):
+    return (
+        {
+            "seal": "SourceStamp",
+            "watermark": "SourceWatermark",
+            "signature": "SourceAppearance",
+            "ink": "SourceInk",
+        }[layer["kind"]]
+        + "-"
+        + layer["sha256"]
+    )
+
+
+def emit_layer(p, src, layer, blobs=None, spans=()):
+    if layer["kind"] == "seal":
+        result = _separate(src, layer["box"])
+        raw = result and result[0]
+    elif layer["kind"] == "ink":
+        from .scan_ink import propose_ink
+
+        result = propose_ink(src, layer["parent_box"], spans)
+        raw = (
+            result[1]
+            if result and result[0] == layer["box"] and result[2] == layer["ids"]
+            else None
+        )
+    else:
+        raw = (blobs or {}).get(layer["sha256"])
+    if not raw or hashlib.sha256(raw).hexdigest() != layer["sha256"]:
+        raise ValueError("Source layer changed before export")
     x, y, w, h = _extent(layer)
-    shape = p.add_run().add_picture(BytesIO(result[0]), width=w, height=h)
+    shape = p.add_run().add_picture(BytesIO(raw), width=w, height=h)
     root = shape._inline
     root.tag = qn("wp:anchor")
     for name, value in dict(
@@ -170,13 +196,13 @@ def emit_layer(p, src, layer):
         axis.append(offset)
         root.insert(i, axis)
     info = root.find(qn("wp:docPr"))
-    info.set("name", "SourceStamp-" + layer["sha256"])
+    info.set("name", _name(layer))
     info.set("descr", layer["alt"])
     root.insert(root.index(info), XML("wp:wrapNone"))
 
 
 def verify_layers(archive, roots, ir):
-    """Allow only declared, local source stamps. Reject every other anchor."""
+    """Allow only declared source layers. Reject every other anchor."""
     from lxml import etree as ET
     import posixpath
 
@@ -198,7 +224,7 @@ def verify_layers(archive, roots, ir):
         ext = anchor.find(qn("wp:extent"))
         blobs = list(anchor.iter(qn("a:blip")))
         if (
-            layer.get("kind") != "seal"
+            layer.get("kind") not in {"seal", "watermark", "signature", "ink"}
             or root.tag != qn("w:document")
             or anchor.get("locked") != "1"
             or len(list(anchor.iter(qn("pic:pic")))) != 1
@@ -208,7 +234,7 @@ def verify_layers(archive, roots, ir):
             or blobs[0].get(qn("r:link")) is not None
             or info is None
             or ext is None
-            or info.get("name") != "SourceStamp-" + layer["sha256"]
+            or info.get("name") != _name(layer)
             or info.get("descr") != layer["alt"]
             or (ext.get("cx"), ext.get("cy")) != (str(w), str(h))
         ):

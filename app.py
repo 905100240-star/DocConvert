@@ -32,7 +32,7 @@ class Window:
         self.unirec = tk.BooleanVar(value=False)
         self.paddle_vl = tk.BooleanVar(value=False)
         self.fit = tk.StringVar(value="none")
-        root.title("FlowDoc 10.2  ·  PDF 转 Word")
+        root.title("FlowDoc 10.3  ·  PDF 转 Word")
         root.geometry("795x600")
         root.minsize(695, 540)
         root.configure(bg="#f4f6f8")
@@ -242,6 +242,11 @@ class Window:
                 info = f"{out}\n\n原稿共 {count} 页。"
                 q = result["quality"]
                 info += f" 识别到 {q['source_tables']} 张数据表，写入 {q['math']} 个 Word 公式。"
+                layers = q.get("source_layers", {})
+                if layers.get("signature"):
+                    info += "\n签名和日期仅保留 PDF 中可见的外观。请在原始 PDF 中核对数字签名。"
+                if layers.get("ink"):
+                    info += "\n已保留与印色交叠的手写笔迹，请核对笔画完整性。"
                 if q.get("coverage_review"):
                     status = "已生成，内容待核验"
                     info += "\n存在未核实的原稿区域，涉及页码 " + ", ".join(

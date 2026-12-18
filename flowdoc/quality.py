@@ -111,7 +111,7 @@ def inspect_docx(path, ir):
         layers = page.get("scan_layers", [])
         for layer in layers:
             letters = compact("".join(source[k] for k in layer["ids"]))
-            if letters != compact(layer["alt"]):
+            if layer["kind"] in ("seal", "ink") and letters != compact(layer["alt"]):
                 raise ValueError("Source stamp transcription changed")
             images += 1
             graphic_labels += len(letters)
@@ -263,7 +263,16 @@ def inspect_docx(path, ir):
                 if p.get("coverage", {}).get("unresolved")
             ],
             figures=images,
-            source_stamps=sum(len(p.get("scan_layers", [])) for p in ir["pages"]),
+            source_stamps=sum(
+                l["kind"] == "seal"
+                for p in ir["pages"]
+                for l in p.get("scan_layers", [])
+            ),
+            source_layers=dict(
+                Counter(
+                    l["kind"] for p in ir["pages"] for l in p.get("scan_layers", [])
+                )
+            ),
             math=len(math),
             compound_scripts=grouped,
             numbered_slots=slots.total(),

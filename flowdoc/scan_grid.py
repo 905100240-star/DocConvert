@@ -380,4 +380,48 @@ def layered_tables(page, layout, spans, figures, tabs, issues):
                 labels=len(layer["ids"]),
             )
         )
+    if layers:
+        _add_ink(page, layers, spans, layout, tabs, figures, issues)
     return layers
+
+
+def _add_ink(page, layers, spans, layout, tabs, figures, issues):
+    import hashlib
+    from .scan_ink import propose_ink
+
+    protected = (
+        figures
+        + [t["box"] for t in tabs]
+        + [
+            d["box"]
+            for d in layout
+            if d["type"]
+            in {"display_formula", "inline_formula", "table", "image", "chart"}
+        ]
+    )
+    for layer in list(layers):
+        parent = layer["box"]
+        if any(overlap(parent, r) for r in protected):
+            continue
+        candidate = propose_ink(page, parent, spans)
+        if not candidate:
+            continue
+        box, raw, ids = candidate
+        if any(overlap(box, r) for r in protected) or any(
+            set(ids).intersection(other["ids"])
+            or (other is not layer and overlap(box, other["box"]))
+            for other in layers
+        ):
+            continue
+        texts = {s["id"]: s["text"] for s in spans}
+        layers.append(
+            dict(
+                kind="ink",
+                ids=ids,
+                box=box,
+                parent_box=parent,
+                alt=" ".join(texts[k] for k in ids),
+                sha256=hashlib.sha256(raw).hexdigest(),
+            )
+        )
+        issues.append(dict(code="ink_review", page=page.number + 1, box=box))

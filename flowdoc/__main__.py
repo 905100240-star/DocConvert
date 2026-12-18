@@ -24,6 +24,7 @@ from .math_scan import recover_math
 from .mixed_detect import recover_mixed
 from .mixed_powers import recover_powers
 from .parse import LocalOCR, digest, extract
+from .pdf_layers import separate
 from .plan import plan
 from .quality import fit_pages, inspect_docx
 from .rescan import signed_decimals, text_pass
@@ -86,6 +87,9 @@ def build(
     for i, p in enumerate(pdf):
         if p.rotation:
             p.remove_rotation()
+        overlays = []
+        if not profile:
+            p, scratch, overlays, _ = separate(p)
         layout = detector.detect(p) if detector else []
         regions = None
         has_det6 = models is not None and (ROOT / "det6/inference.onnx").is_file()
@@ -96,11 +100,24 @@ def build(
             supplement(p, items, layout, models, issues, regions, rescue=True)
 
         source_regions = inventory(p, layout) if models else []
-        spans, images, scan = extract(
-            p, ocr, issues, layout, rescue if has_det6 else None
-        )
+        # A standalone machine-readable symbol has no editable body. Check
+        # its source pixels before sending the finder patterns to OCR.
+        from .scan_codes import discover
+        from .parse import overlap
+
+        isolated_codes = []
+        if not profile and not p.get_text().strip() and p.get_images():
+            isolated_codes = [
+                r for r in discover(p, [], layout) if overlap(p.rect, r) > 0.5
+            ]
+        if isolated_codes:
+            spans, images, scan = [], [], True
+        else:
+            spans, images, scan = extract(
+                p, ocr, issues, layout, rescue if has_det6 else None
+            )
         trace = None
-        if models:
+        if models and not isolated_codes:
             raw = observe(spans)
             trace = dict(extracted=raw, current=raw, changes=[])
             recover_native(p, spans, layout, models, issues)
@@ -138,6 +155,10 @@ def build(
                         checkpoint(trace, "paddle_vl", spans)
                 recover_stacked(p, spans, layout, models, issues)
                 checkpoint(trace, "stacked_math", spans)
+                from .scan_blanks import recover as recover_blanks
+
+                recover_blanks(p, spans, layout, issues)
+                checkpoint(trace, "scan_blanks", spans)
             else:
                 checkpoint(trace, "text", spans)
         ph = {**hints.get("defaults", {}), **hints.get("pages", {}).get(str(i + 1), {})}
@@ -146,12 +167,27 @@ def build(
                 raise ValueError("Region transcription requires a scan")
             page = reviewed_scan(p, spans, ph)
         else:
-            page = plan(p, spans, images, scan, ph, issues, layout, models)
+            page = plan(
+                p,
+                spans,
+                images,
+                scan,
+                ph,
+                issues,
+                layout,
+                models,
+                isolated_codes=isolated_codes,
+            )
         if trace is not None:
             checkpoint(trace, "layout", spans)
             trace.pop("current")
             page["evidence"] = trace
         page["layout"] = layout
+        if overlays:
+            page.setdefault("scan_layers", []).extend(overlays)
+            issues.append(
+                dict(code="pdf_appearance", page=i + 1, objects=len(overlays))
+            )
         if models:
             account(p, page, source_regions, issues)
         if regions is not None:

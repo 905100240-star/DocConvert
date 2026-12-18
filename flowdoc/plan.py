@@ -94,7 +94,31 @@ def para(rows, width, left, body_size):
                     and re.search(r"[a-zA-Z0-9.,;:?!\]\)]$", a)
                 ):
                     t = " " + t
-            if s.get("method") in (
+            if s.get("blank_rules"):
+                pos = 0
+                for rule in s["blank_rules"]:
+                    lo, hi = rule["range"]
+                    mark = s["text"][lo:hi]
+                    symbol_at = t.find(mark, pos)
+                    if symbol_at < 0:
+                        continue
+                    if symbol_at > pos:
+                        runs.append(dict(attrs, text=t[pos:symbol_at]))
+                    field_width = rule["box"][2] - rule["box"][0]
+                    pad = max(0, (field_width - s["size"]) / 2)
+                    if pad:
+                        runs.append(
+                            dict(attrs, text="　", field_width=pad, underline=True)
+                        )
+                    runs.append(dict(attrs, text=mark, underline=True))
+                    if pad:
+                        runs.append(
+                            dict(attrs, text="　", field_width=pad, underline=True)
+                        )
+                    pos = symbol_at + len(mark)
+                if pos < len(t):
+                    runs.append(dict(attrs, text=t[pos:]))
+            elif s.get("method") in (
                 "mixed_powers",
                 "inline_algebra",
                 "answer_line",
@@ -120,6 +144,7 @@ def para(rows, width, left, body_size):
             elif (
                 runs
                 and not runs[-1].get("icon")
+                and not runs[-1].get("underline")
                 and not attrs["expr"]
                 and all(runs[-1][k] == v for k, v in attrs.items())
             ):
@@ -399,7 +424,18 @@ def marginal_track(track, horizontal, width, height):
     return median(clearances) > em
 
 
-def plan(page, spans, images, scan, hints, issues, layout=(), models=None):
+def plan(
+    page,
+    spans,
+    images,
+    scan,
+    hints,
+    issues,
+    layout=(),
+    models=None,
+    *,
+    isolated_codes=(),
+):
     w, h = page.rect.width, page.rect.height
     body = mode(
         [round(s["size"] * 2) / 2 for s in spans for _ in s["text"] if s["size"] > 0],
@@ -449,6 +485,25 @@ def plan(page, spans, images, scan, hints, issues, layout=(), models=None):
         from .scan_grid import layered_tables, ruled_tables
 
         layers = layered_tables(page, layout, spans, figs, tabs, issues)
+    codes = []
+    if scan and not hints:
+        from .scan_codes import discover
+
+        for rect in isolated_codes or discover(page, spans, layout):
+            intersect = [
+                r for r in figs if max(overlap(rect, r), overlap(r, rect)) > 0.1
+            ]
+            if any(min(overlap(rect, r), overlap(r, rect)) < 0.65 for r in intersect):
+                continue
+            if any(overlap(t["box"], rect) for t in tabs + layers):
+                continue
+            for r in intersect:
+                figs.remove(r)
+            figs.append(rect)
+            codes.append(rect)
+            issues.append(
+                dict(code="source_code_graphic", box=rect, page=page.number + 1)
+            )
     labels = [sid for layer in layers for sid in layer["ids"]]
     if models:
         model_tables(page, layout, spans, tabs, figs, models, issues, exclude=labels)
@@ -478,21 +533,29 @@ def plan(page, spans, images, scan, hints, issues, layout=(), models=None):
         figs.extend(repair_ratio_bars(page, spans, protected, models, issues, body))
         diagram_rows(page, layout, spans, figs, models, issues, body)
     if "figures" not in hints and not layout:
-        figs = pictures(page, images, spans, tabs, issues)
+        figs = codes + [
+            r
+            for r in pictures(page, images, spans, tabs, issues)
+            if not any(overlap(r, box) for box in codes)
+        ]
     objects = tabs[:]
     claimed = {sid for t in tabs for sid in t["ids"]}
     claimed.update(labels)
     for r in figs:
-        if "figures" not in hints and (
-            overlap(page.rect, r) > 0.5
-            or (
-                r not in confirmed
-                and any(len(s["text"]) > 32 and inside(s, r) for s in spans)
+        if (
+            r not in codes
+            and "figures" not in hints
+            and (
+                overlap(page.rect, r) > 0.5
+                or (
+                    r not in confirmed
+                    and any(len(s["text"]) > 32 and inside(s, r) for s in spans)
+                )
             )
         ):
             issues.append(dict(page=page.number + 1, code="graphic_conflict", box=r))
             continue
-        if overlap(page.rect, r) > 0.50:
+        if r not in codes and overlap(page.rect, r) > 0.50:
             raise ValueError("Whole-page figure forbidden")
         embedded = [s for s in spans if inside(s, r) and s["id"] not in claimed]
         if any(len(s["text"]) > 60 for s in embedded):
@@ -500,7 +563,13 @@ def plan(page, spans, images, scan, hints, issues, layout=(), models=None):
         ids = [s["id"] for s in embedded]
         claimed.update(ids)
         objects.append(
-            dict(kind="figure", box=r, ids=ids, alt=linestring(embedded)[:1024])
+            dict(
+                kind="figure",
+                box=r,
+                ids=ids,
+                alt=linestring(embedded)[:1024],
+                **({"source_code": True} if r in codes else {}),
+            )
         )
     for r, math in hints.get("equations", []):
         ids = [s["id"] for s in spans if inside(s, r) and s["id"] not in claimed]

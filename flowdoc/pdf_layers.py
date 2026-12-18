@@ -1,0 +1,203 @@
+"""Separate explicit PDF appearances without editing the source document."""
+
+import hashlib
+import re
+
+import numpy as np
+import pymupdf as fitz
+
+from .parse import overlap, rounded
+
+# A deliberately small subset of PDF marked content. Only a standalone,
+# balanced graphics-state invocation of one named Form XObject qualifies.
+# Do not parse arbitrary strings, inline images, or nested dictionaries.
+_NAME = rb"/[A-Za-z0-9_.#-]+"
+_NUMBER = rb"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
+_MARK = re.compile(
+    rb"/Artifact\s*<<(?P<props>(?:\s*" + _NAME + rb"\s*" + _NAME + rb")+\s*)>>\s*BDC\s+"
+    rb"q\s+(?:(?:" + _NUMBER + rb"\s+){6}cm\s+)?"
+    rb"(?:" + _NAME + rb"\s+gs\s+)?(?P<form>" + _NAME + rb")\s+Do\s+Q\s+EMC\s*\Z"
+)
+
+KINDS = {"signature", "watermark"}
+
+
+def _record(kind, box, raw, description):
+    return dict(
+        kind=kind,
+        box=rounded(box),
+        ids=[],
+        alt=description,
+        sha256=hashlib.sha256(raw).hexdigest(),
+    )
+
+
+def _signatures(page, widgets):
+    """Keep the actual visible appearance, never the signature value or certificate."""
+    layers = []
+    blobs = {}
+    for w in widgets:
+        if w.field_type != fitz.PDF_WIDGET_TYPE_SIGNATURE or not w.is_signed:
+            return
+        doc = page.parent
+        typ, flag = doc.xref_get_key(w.xref, "F")
+        if typ == "int" and int(flag) & (1 | 2 | 32):
+            return
+        r = w.rect
+        if (
+            doc.xref_get_key(w.xref, "AP/N")[0] != "xref"
+            or r.is_empty
+            or overlap(page.rect, r) > 0.25
+            or overlap(r, page.rect) < 0.995
+        ):
+            return
+        # Widget._annot exposes the annotation display list in PyMuPDF.
+        # Render only the appearance so underlying type is not duplicated.
+        z = min(3, 1600 / max(r.width, r.height))
+        annotation = w._annot
+        pix = annotation.get_pixmap(
+            matrix=fitz.Matrix(z, z), alpha=True, colorspace=fitz.csRGB
+        )
+        if not pix.width or not pix.height or not any(pix.samples[3::4]):
+            return
+        description = " ".join(annotation.get_text().split())
+        if len(description) > 256 or any(ord(c) < 32 for c in description):
+            return
+        raw = pix.tobytes("png")
+        layer = _record("signature", r, raw, description)
+        blobs[layer["sha256"]] = raw
+        layers.append(layer)
+    return layers, blobs
+
+
+def _watermark(page):
+    # Never discard an unmarked overlay based on slope, colour or repeated text.
+    if page.annot_xrefs() or not page.get_images():
+        return
+    refs = page.get_contents()
+    if len(refs) != 1 or page.parent.xref_get_key(refs[0], "Length")[0] != "int":
+        return
+    if int(page.parent.xref_get_key(refs[0], "Length")[1]) > 65536:
+        return
+    data = page.read_contents()
+    if len(data) > 262144 or b"/Watermark" not in data:
+        return
+    mark = _MARK.search(data)
+    if not mark or not re.search(rb"/Subtype\s*/Watermark(?=[\s/]|$)", mark["props"]):
+        return
+    if not any(
+        not parent and name == mark["form"][1:].decode("ascii")
+        for _, name, parent, _ in page.get_xobjects()
+    ):
+        return
+    # Restrict the background to an ordinary scanned image. A complex
+    # stream can contain comments, binary data and nested marked content.
+    body = data[: mark.start()].strip()
+    if not re.fullmatch(
+        rb"(?:" + _NAME + rb"\s*<<\s*/MCID\s+\d+\s*>>\s*BDC\s+)?q\s+"
+        rb"(?:" + _NUMBER + rb"\s+){6}cm\s+" + _NAME + rb"\s+Do\s+Q(?:\s+EMC)?",
+        body,
+    ) or body.startswith(b"/") != body.endswith(b"EMC"):
+        return
+    images = page.get_image_info()
+    if len(images) != 1 or overlap(page.rect, images[0]["bbox"]) < 0.6:
+        return
+    return body, mark[0]
+
+
+def _set_stream(page, data):
+    doc = page.parent
+    x = doc.get_new_xref()
+    doc.update_object(x, "<<>>")
+    doc.update_stream(x, data)
+    page.set_contents(x)
+    return doc.reload_page(page)
+
+
+def _split_mark(work, body, mark):
+    overlay = _set_stream(work[0], mark)
+    ops = overlay.get_bboxlog()
+    if not ops or any(op[0] not in {"fill-text", "stroke-text"} for op in ops):
+        return
+    trace = overlay.get_texttrace()
+    if not trace or not all(0 < t["opacity"] < 1 for t in trace):
+        return
+    description = " ".join(overlay.get_text().split())
+    if (
+        not description
+        or len(description) > 256
+        or any(ord(c) < 32 for c in description)
+    ):
+        return
+    rect = fitz.Rect()
+    for _, box in ops:
+        rect |= fitz.Rect(box)
+    rect &= overlay.rect
+    if rect.is_empty or overlap(overlay.rect, rect) > 0.45:
+        return
+    z = min(3, 1800 / max(rect.width, rect.height))
+    pix = overlay.get_pixmap(matrix=fitz.Matrix(z, z), clip=rect, alpha=True)
+    alpha = np.frombuffer(pix.samples, np.uint8)[3::4]
+    if not alpha.size or not alpha.any() or (alpha > 0).mean() > 0.4:
+        return
+    raw = pix.tobytes("png")
+    layer = _record("watermark", rect, raw, description)
+    clean = _set_stream(overlay, body)
+    if clean.get_text().strip() or len(clean.get_image_info()) != 1:
+        return
+    return clean, [layer], {layer["sha256"]: raw}
+
+
+class _WorkingPage:
+    """Expose source numbering, keeping the one-page PDF's methods bound to page zero."""
+
+    def __init__(self, page, number):
+        self._page = page
+        self.number = number
+
+    def __getattr__(self, name):
+        return getattr(self._page, name)
+
+
+def separate(page):
+    """Return working page, scratch document, declarations and appearance bytes.
+
+    The owner of a temporary page must stay alive for the duration of its use.
+    Export replays the same separation from the original and checks hashes.
+    """
+    empty = page, None, [], {}
+    try:
+        widgets = list(page.widgets()) if page.annot_xrefs() else []
+        if widgets:
+            result = _signatures(page, widgets)
+            if not result:
+                return empty
+            layers, blobs = result
+        else:
+            mark = _watermark(page)
+            if not mark:
+                return empty
+        work = fitz.open()
+        work.insert_pdf(
+            page.parent, from_page=page.number, to_page=page.number, widgets=False
+        )
+        if widgets:
+            clean = work[0]
+            if list(clean.widgets()):
+                return empty
+        else:
+            result = _split_mark(work, *mark)
+            if not result:
+                return empty
+            clean, layers, blobs = result
+        # Preserve the source page id used by the evidence inventory.
+        return _WorkingPage(clean, page.number), work, layers, blobs
+    except (
+        AttributeError,
+        ValueError,
+        RuntimeError,
+        TypeError,
+        IndexError,
+        OverflowError,
+    ):
+        return empty
