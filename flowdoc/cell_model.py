@@ -13,6 +13,7 @@ from .math_scan import infer_expr
 from .parse import inside, linestring, overlap, rounded, row_groups
 from .regions import grid_lines
 from .table_grid import MAX_COLUMN_EDGES
+from .table_repair import joint_labels, reconcile
 
 
 def boundaries(values, eps):
@@ -176,7 +177,7 @@ def reread_cell(page, models, box, items):
     return None
 
 
-def propose_table(page, region, models):
+def propose_table(page, region, models, spans=(), trace=None):
     r = fitz.Rect(region)
     xs, ys = grid_lines(page, r)
     kind = "wired" if len(xs) >= 2 or len(ys) >= 2 else "wireless"
@@ -199,6 +200,11 @@ def propose_table(page, region, models):
             continue
         boxes.append(b)
     grid = topology(boxes)
+    candidates = [s for s in spans if inside(s, region)]
+    if not grid and trace is not None:
+        grid = reconcile(
+            boxes, candidates, (xs, ys), trace, lambda rect: grid_lines(page, rect)
+        )
     if grid:
         a, b, _ = grid
         if overlap(r, [a[0], b[0], a[-1], b[-1]]) < 0.7:
@@ -206,6 +212,11 @@ def propose_table(page, region, models):
         # Strong full-length rules are a veto for a model that collapses rows.
         if len(xs) > len(a) + 1 or len(ys) > len(b) + 1:
             grid = None
+        if grid and trace is not None and candidates:
+            cells = joint_labels(a, b, grid[2], candidates, xs)
+            if len(cells) < len(grid[2]):
+                trace["repeated_group_labels"] = len(grid[2]) - len(cells)
+                grid = a, b, cells
     return kind, boxes, grid
 
 
@@ -222,7 +233,8 @@ def model_tables(page, layout, spans, tabs, figs, models, issues):
             continue
         if (r[2] - r[0]) < 24 or (r[3] - r[1]) < 12:
             continue
-        kind, boxes, grid = propose_table(page, r, models)
+        trace = {}
+        kind, boxes, grid = propose_table(page, r, models, spans, trace)
         d["cells_model"] = kind
         d["cell_candidates"] = [rounded(b) for b in boxes]
         if not grid:
@@ -230,6 +242,8 @@ def model_tables(page, layout, spans, tabs, figs, models, issues):
         xs, ys, topo = grid
         region = [xs[0], ys[0], xs[-1], ys[-1]]
         items = [s for s in spans if inside(s, region)]
+        if trace and any(inside(s, r) != inside(s, region) for s in spans):
+            continue
         if not items or any(s["id"] in t["ids"] for s in items for t in tabs):
             continue
         if any(s.get("latex") for s in items):
@@ -247,6 +261,8 @@ def model_tables(page, layout, spans, tabs, figs, models, issues):
             continue
         if any(overlap(s["box"], box) < 0.55 for box, g in buckets for s in g):
             continue
+        if trace:
+            d["cell_repair"] = trace
         cells = []
         em = median(s["size"] for s in items)
         for (i, j, end, stop), (box, g) in zip(topo, buckets):

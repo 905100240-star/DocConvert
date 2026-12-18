@@ -173,6 +173,8 @@ def make_table(doc, widths, rows, border, margin=18):
 
 
 def render_table(doc, b, width, scale):
+    from .table_scripts import table_runs
+
     widths = b["widths"]
     heights = b["heights"]
     ratio = min(1, width / sum(widths))
@@ -190,19 +192,29 @@ def render_table(doc, b, width, scale):
         if cell["rs"] > 1 or cell["cs"] > 1:
             c = c.merge(grid[i + cell["rs"] - 1][j + cell["cs"] - 1])
         p = c.paragraphs[0]
-        val = cell["text"]
         size = max(5, b["size"] * min(1, ratio) * scale - 0.4)
         space(p, size * 1.19, 0, cell.get("align", "left"))
         if cell.get("expr"):
             equation(p, cell["expr"], size)
             p.paragraph_format.line_spacing = 1.0
         else:
-            font(p.add_run(val), size, cell.get("bold", False))
+            for text, pos in table_runs(cell):
+                font(p.add_run(text), size, cell.get("bold", False), pos=pos)
     return t
 
 
-def picture(page, box, parts=None):
-    if (page.rect & fitz.Rect(box)).get_area() > 0.51 * page.rect.get_area():
+def picture(page, box, parts=None, *, vector_region=False):
+    clip = page.rect & fitz.Rect(box)
+    # A separately validated path drawing can be larger than a text-page
+    # image. Never admit a whole sheet, embedded bitmap or ordinary text.
+    if clip.get_area() > 0.51 * page.rect.get_area() and not (
+        vector_region
+        and clip.width < page.rect.width
+        and clip.height < page.rect.height
+        and not page.get_image_info()
+        and not page.get_text("words")
+        and page.get_cdrawings()
+    ):
         raise ValueError("Full-page raster output is not allowed")
     px = page.get_pixmap(matrix=fitz.Matrix(3, 3), clip=fitz.Rect(box), alpha=False)
     if parts:
@@ -274,7 +286,7 @@ def emit(doc, src, b, width, scale, space_scale, gap, *, align_math=False):
             1, scale + 0.025
         )
         if "offset" in b:
-            space(p, 12, gap * space_scale, "left")
+            space(p, 12, (gap + b.get("graphic_gap", 0)) * space_scale, "left")
             p.paragraph_format.left_indent = Pt(offset)
             if choice and choice.get("box"):
                 label = choice["box"]
@@ -290,7 +302,13 @@ def emit(doc, src, b, width, scale, space_scale, gap, *, align_math=False):
             space(p, 12, min(5, gap) * space_scale, "center")
         p.paragraph_format.line_spacing = 1.0
         pic = p.add_run().add_picture(
-            picture(src, box, b.get("clip_parts")), width=Pt(w)
+            picture(
+                src,
+                box,
+                b.get("clip_parts"),
+                vector_region=b.get("vector_region", False),
+            ),
+            width=Pt(w),
         )
         pic._inline.docPr.set("descr", b.get("alt", ""))
     elif kind == "math":
@@ -407,6 +425,19 @@ def column_flow(ir, pg, c):
     return group_neighbors(c["blocks"])
 
 
+def running_line(p, page, role):
+    style = page.get(role + "_style", {})
+    size = style.get("size", 8)
+    side = style.get("align", "center")
+    space(p, size * 1.25, align=side)
+    indent = style.get("indent", 0)
+    if indent and side == "left":
+        p.paragraph_format.left_indent = Pt(indent)
+    if indent and side == "right":
+        p.paragraph_format.right_indent = Pt(indent)
+    font(p.add_run(page.get(role, "")), size, color=0x665D56 if role == "footer" else 0)
+
+
 def compile_doc(pdf, ir, path, scales=None):
     d = docx.Document()
     normal = d.styles["Normal"]
@@ -438,8 +469,10 @@ def compile_doc(pdf, ir, path, scales=None):
             sec.top_margin = Pt(t)
             sec.right_margin = Pt(r)
             sec.bottom_margin = Pt(b)
-            sec.header_distance = Pt(10)
-            sec.footer_distance = Pt(max(9, b * 0.48))
+            sec.header_distance = Pt(pg.get("header_style", {}).get("distance", 10))
+            sec.footer_distance = Pt(
+                pg.get("footer_style", {}).get("distance", max(9, b * 0.48))
+            )
             prop = sec._sectPr
             grid = prop.find(qn("w:docGrid"))
             if grid is not None:
@@ -464,12 +497,10 @@ def compile_doc(pdf, ir, path, scales=None):
                 if pg.get("header") or (i and ir["pages"][i - 1].get("header")):
                     sec.header.is_linked_to_previous = False
                     hp = sec.header.paragraphs[0]
-                    space(hp, 10, align="center")
-                    font(hp.add_run(pg.get("header", "")), 8)
+                    running_line(hp, pg, "header")
                 sec.footer.is_linked_to_previous = False
                 p = sec.footer.paragraphs[0]
-                space(p, 10, align="center")
-                font(p.add_run(pg["footer"]), 8, color=0x665D56)
+                running_line(p, pg, "footer")
             for j, c in enumerate(band["columns"]):
                 if j:
                     p = d.add_paragraph()

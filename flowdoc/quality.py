@@ -14,6 +14,8 @@ from docx.oxml.ns import qn
 from lxml import etree as ET
 
 from .write import column_flow, compile_doc
+from .table_verify import verify_data_tables
+from .dual_axis import safe_axes, refine
 
 
 def flatten(blocks):
@@ -192,6 +194,7 @@ def inspect_docx(path, ir):
         if images != len(nodes("w:drawing")):
             raise ValueError("IR and DOCX drawings differ")
         body = next(root for root in roots if root.tag == qn("w:document"))
+        validated_tables = verify_data_tables(ir, body)
         names = {qn("w:t"), qn("m:t")}
         sequence = compact("".join(n.text or "" for n in body.iter() if n.tag in names))
         if sequence != "".join(ordered_body(ir)):
@@ -235,6 +238,13 @@ def inspect_docx(path, ir):
             paragraphs=len(nodes("w:p")),
             tables=len(nodes("w:tbl")),
             source_tables=table_count,
+            validated_tables=validated_tables,
+            coverage_pages=sum("coverage" in p for p in ir["pages"]),
+            coverage_review=[
+                p["number"]
+                for p in ir["pages"]
+                if p.get("coverage", {}).get("unresolved")
+            ],
             figures=images,
             math=len(math),
             numbered_slots=slots.total(),
@@ -447,7 +457,8 @@ def fit_pages(pdf, ir, path, *, word=False):
             accepted = (
                 result["pages"] == n
                 and result["matched_anchors"] >= best["matched_anchors"]
-                and len(common) >= len(errors) * 0.99
+                and safe_axes(errors, trial_errors)
+                and set(result["spill"]) <= set(best["spill"])
                 and deviation(trial_errors) < deviation(errors) - 0.25
             )
             history.append(
@@ -477,6 +488,8 @@ def fit_pages(pdf, ir, path, *, word=False):
         selected, best = fit_wraps(
             pdf, ir, path, selected, best, history, index, office
         )
+    if best["pages"] == n:
+        selected, best = refine(pdf, ir, path, selected, best, history, index, office)
     if selected != path:
         os.replace(selected, path)
     ir["quality"]["rendered_pages"] = best["pages"]

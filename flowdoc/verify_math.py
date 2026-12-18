@@ -10,6 +10,7 @@ import pymupdf as fitz
 from .inference import raster
 from .math_context import DETAIL_PX, GRID_PX, INK_PIXELS, expand, linear, sample
 from .math_scan import normalize_latex
+from .math_segments import explicit_runs, uncertain_baseline
 from .parse import overlap, union
 from .quality import math_symbols
 from .scan_math_regions import components, extent
@@ -29,6 +30,17 @@ def expressions(t):
 
 
 def prose_tokens(text):
+    # A partially flattened line must reach the independent optical passes.
+    if uncertain_baseline(text):
+        return
+    if re.search(r"\d\s*[A-Za-z][⁰¹²³⁴⁵⁶⁷⁸⁹]", text):
+        # A scalar followed by a single raised unit often denotes a quantity.
+        # Require independent recognition rather than assuming an equation.
+        return
+    return _compact_runs(text) or explicit_runs(text)
+
+
+def _compact_runs(text):
     """Keep each prose connector and split out only complete algebraic clauses."""
     # Preserve the original connectors (including spaces) and never infer
     # a formula from an introductory word. Only self-contained clauses with
@@ -83,6 +95,9 @@ def prose_tokens(text):
         if not valid or depth or ("^" not in val and len(sides) < 2):
             continue
         if len(sides) == 1 and not re.search(r"[+×÷·=-]", plain):
+            continue
+        # Do not drop non-ASCII variables from the left of an operator.
+        if raw[0] in "+−-" and m.start() and text[m.start() - 1].isalpha():
             continue
         separator = text[end : m.start()]
         if separator:
@@ -321,7 +336,7 @@ def verify_expressions(page, spans, layout, models, issues):
         expr = s.get("expr")
         if (
             not expr
-            and ("=" in text or re.search("[²³⁴⁵⁶⁷⁸⁹]", text))
+            and ("=" in text or re.search("[⁰¹²³⁴⁵⁶⁷⁸⁹ⁿ]", text))
             and s["confidence"] >= 0.87
         ):
             spans_out = prose_tokens(text)

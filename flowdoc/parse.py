@@ -135,6 +135,7 @@ def get_spans(page):
                         italic=bool(s["flags"] & 2),
                         vertical=abs(line["dir"][1]) > 0.5,
                         source="pdf",
+                        native_line=(bi, li),
                         recovered=s.get("recovered", False),
                         hidden=s.get("alpha", 255) == 0
                         or ("char_flags" in s and not (s["char_flags"] & 24)),
@@ -304,38 +305,9 @@ def extract(page, ocr, issues, layout=(), fallback=None):
         )
     if not spans and not images and page.get_drawings():
         return paper_scan(page, rect, ocr, issues, fallback), [], True
-    # A native page can contain scanned paragraphs or a pasted table.
-    # Read only uncovered raster areas with a text or table prediction.
-    for k, b in enumerate(images[:]):
-        if overlap(rect, b) < 0.025:
-            continue
-        regions = [
-            d
-            for d in layout
-            if d["score"] > 0.75
-            and d["type"]
-            in ("abstract", "text", "table", "reference_content", "doc_title")
-            and overlap(d["box"], b) > 0.80
-            and not any(inside(s, d["box"]) for s in spans)
-        ]
-        if not regions:
-            continue
-        extra = [
-            s
-            for s in ocr.read(page, fitz.Rect(b), f"mix{k}")
-            if not any(overlap(s["box"], v["box"]) > 0.45 for v in spans)
-        ]
-        if extra:
-            spans.extend(extra)
-            images.remove(b)
-            issues.append(
-                dict(
-                    page=page.number + 1,
-                    code="mixed_ocr_review",
-                    box=b,
-                    low=[s["id"] for s in extra if s["confidence"] < 0.90],
-                )
-            )
+    from .native_recovery import supplement_mixed
+
+    supplement_mixed(page, ocr, spans, images, layout, issues)
     return spans, images, False
 
 

@@ -7,6 +7,7 @@ from collections import Counter
 from statistics import median
 
 from .bands import layout_bands
+from .content_guard import isolated_vectors, vector_panel
 from .cell_model import model_tables
 from .native_inline import restore_inline
 from .parse import (
@@ -405,6 +406,41 @@ def plan(page, spans, images, scan, hints, issues, layout=(), models=None):
         10,
     )
     figs = hints.get("figures", [])
+    vector_boxes = (
+        isolated_vectors(page, spans, layout) if scan and models and not hints else []
+    )
+    if vector_boxes:
+        # A single row of separately bounded illustrations, no body text.
+        panel = vector_panel(vector_boxes, spans)
+        x, y, u, v = panel["box"]
+        left, right = max(1, x), max(1, w - u)
+        top = max(1, y - body)
+        issues.append(
+            dict(
+                code="vector_graphics", page=page.number + 1, regions=len(vector_boxes)
+            )
+        )
+        return dict(
+            number=page.number + 1,
+            width=w,
+            height=h,
+            source=spans,
+            scan=True,
+            sections=[
+                dict(
+                    columns=[dict(width=w - left - right, blocks=[panel])], gap=0, top=0
+                )
+            ],
+            header="",
+            header_ids=[],
+            footer="",
+            footer_ids=[],
+            style="normal",
+            margins=[left, top, right, max(1, h - v - body)],
+            scale=[1, 1],
+            spacing={},
+            isolated_graphics=True,
+        )
     if layout and "figures" not in hints:
         figs = graphics(page, layout, spans, images, issues)
     tabs = detect_tables(page, spans, figs, issues) if not scan else []

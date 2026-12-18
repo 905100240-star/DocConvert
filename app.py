@@ -32,7 +32,7 @@ class Window:
         self.unirec = tk.BooleanVar(value=False)
         self.paddle_vl = tk.BooleanVar(value=False)
         self.fit = tk.StringVar(value="none")
-        root.title("FlowDoc 8.2  ·  PDF 转 Word")
+        root.title("FlowDoc 10  ·  PDF 转 Word")
         root.geometry("795x600")
         root.minsize(695, 540)
         root.configure(bg="#f4f6f8")
@@ -242,6 +242,11 @@ class Window:
                 info = f"{out}\n\n原稿共 {count} 页。"
                 q = result["quality"]
                 info += f" 识别到 {q['source_tables']} 张数据表，写入 {q['math']} 个 Word 公式。"
+                if q.get("coverage_review"):
+                    status = "已生成，内容待核验"
+                    info += "\n存在未核实的原稿区域，涉及页码 " + ", ".join(
+                        map(str, q["coverage_review"])
+                    )
                 if unirec:
                     calls = result["specialist_calls"].get(
                         "unirec/unirec_encoder.onnx", 0
@@ -340,17 +345,24 @@ class Window:
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--convert":
         # Headless acceptance test and scripted use of the same packaged engine.
-        if len(sys.argv) < 4:
-            raise ValueError("Expected input.pdf output.docx")
-        target = Path(sys.argv[3])
-        convert(
-            Path(sys.argv[2]),
-            target,
-            ir_path=target.with_suffix(".json") if "--ir" in sys.argv else None,
-            unirec="--unirec" in sys.argv,
-            paddle_vl="--paddle-vl" in sys.argv,
-            fit="word" if "--fit-word" in sys.argv else "--fit" in sys.argv,
-        )
+        try:
+            if len(sys.argv) < 4:
+                raise ValueError("Expected input.pdf output.docx")
+            target = Path(sys.argv[3])
+            convert(
+                Path(sys.argv[2]),
+                target,
+                ir_path=target.with_suffix(".json") if "--ir" in sys.argv else None,
+                unirec="--unirec" in sys.argv,
+                paddle_vl="--paddle-vl" in sys.argv,
+                fit="word" if "--fit-word" in sys.argv else "--fit" in sys.argv,
+            )
+        except Exception as exc:
+            # The windowed bootloader has no console. Never block automation
+            # on an exception dialog or save original text to an extra log.
+            if sys.stderr is not None:
+                print(exc, file=sys.stderr)
+            raise SystemExit(1) from None
     else:
         root = tk.Tk()
         Window(root)

@@ -5,6 +5,7 @@ from itertools import accumulate
 import pymupdf as fitz
 
 from .placement import glyphs, norm, scan_errors
+from .dual_axis import safe_axes
 from .quality import compile_doc, inspect_docx, page_blocks, render
 from .scan_alignment import text_units
 
@@ -104,7 +105,7 @@ def fit_wraps(pdf, ir, path, selected, best, history, index, office):
         and result["matched_anchors"] >= best["matched_anchors"]
         and set(result["spill"]) <= set(best["spill"])
         and len(keys) == len(before)
-        and len(common) >= 0.99 * len(old)
+        and safe_axes(old, new)
         and vertical <= 0.35
         and new_penalty < old_penalty
         and all(len(after[k][3]) == len(before[k][3]) for k in changes)

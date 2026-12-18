@@ -4,9 +4,15 @@ FlowDoc · 内网离线 PDF 转 DOCX
 
 > 本仓库保存源码、测试、依赖清单和模型配置。模型权重、离线安装包、原始文档、样本校订文件和生成结果保留在本地。下文中的 `output/`、`profiles/` 和 `wheels/` 路径指向本地工作目录，克隆仓库后需单独准备相应文件。模型校验值见 [inference.py](flowdoc/inference.py) 和 [layout.py](flowdoc/layout.py)。
 
+**V10 自动模式候选版 · 2026-12-18**　[本机启动](output/v10/desktop/FlowDoc/FlowDoc.exe) · [内网离线包](output/v10/desktop/FlowDoc-10-offline-win-x64.zip) · [SHA-256](output/v10/desktop/FlowDoc-10-offline-win-x64.zip.sha256) · [四份转换结果](output/v10/converted/) · [前后对照](output/v10/examples/) · [V9 至 V10 实测和适用边界](docs/v10.md)
+
+**内容完整性 > 排版还原度 > 可编辑性**。自动模式先核对源页与候选区域，再处理原生乱码、混排公式、表格和独立工程图。Word 回渲可按栏核验位置和分页。跨页统计仅调整重复元素的样式。出现“内容待核验”时请双击查看页码。内网部署请整包解压后启动 `FlowDoc.exe`，保留相邻的 `_internal` 目录。
+
+相对 V8.2，32 份材料的有效数据表从 19 张增至 21 张，直接输出分页一致仍为 30 份。30 页数学扫描册的精确公式匹配从 200/251 提高到 209/251，仍低于历史 V8 的 243/251。自动回读不能证明原稿内容全部正确。历史版本及其评测见下文。
+
 **V8.2 自动模式候选版 · 2026-12-18**　[本机启动](output/v8.2/desktop/FlowDoc/FlowDoc.exe) · [内网离线包](output/v8.2/desktop/FlowDoc-8.2-offline-win-x64.zip) · [SHA-256](output/v8.2/desktop/FlowDoc-8.2-offline-win-x64.zip.sha256) · [四份转换结果](output/v8.2/converted/) · [变更、实测和局限](docs/v82.md)
 
-当前源码的目标顺序为**内容完整性 > 排版还原度 > 可编辑性**。新版保留初识证据，限制符号改写，改进分栏、表格、图文对齐和有序回读。32 份切片均通过写回校验，直接输出的分页一致数从 29 份增至 30 份。旧数学册的原生公式精确匹配由 243/251 降至 200/251，数学密集扫描件仍需核对。V8 保留用于对照。内网非商用部署请整包解压，双击 `FlowDoc.exe`。有本机 Word 时建议启用回渲调页。
+V8.2 的目标顺序为**内容完整性 > 排版还原度 > 可编辑性**。新版保留初识证据，限制符号改写，改进分栏、表格、图文对齐和有序回读。32 份切片均通过写回校验，直接输出的分页一致数从 29 份增至 30 份。旧数学册的原生公式精确匹配由 243/251 降至 200/251，数学密集扫描件仍需核对。V8 保留用于对照。内网非商用部署请整包解压，双击 `FlowDoc.exe`。有本机 Word 时建议启用回渲调页。
 
 **[V8 泛化审计](docs/overfitting-audit.md)**　自动转换仍有特定题型、符号和绝对位置相关的脆弱规则。旧数学册的分数只用于开发回归。V8.1 隔离试验有实测退步，未并入主线。详见[泛化约束与反例](docs/generalization.md)。
 
@@ -110,7 +116,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe app.py
 ```
 
-当前源码环境另有 PyInstaller 6.22.3。`tools\build.ps1` 用于开发者重建 EXE，重建会替换对应版本的桌面程序目录。默认输出到 `output/v8.2-core`，加 `-UniRec` 输出到 `output/v8.2-unirec`，加 `-PaddleVL` 输出到 `output/v8.2`。打包工具不属于运行时依赖，离线安装锁文件仅用于运行程序。发布包与普通自动转换均不读取 GPT、WPS 或其他参考 DOCX。
+当前源码环境另有 PyInstaller 6.22.3。`tools\build.ps1` 用于开发者重建 EXE，重建会替换对应版本的桌面程序目录。默认输出到 `output/v10-core`，加 `-UniRec` 输出到 `output/v10-unirec`，加 `-PaddleVL` 输出到 `output/v10`。打包工具不属于运行时依赖，离线安装锁文件仅用于运行程序。发布包与普通自动转换均不读取 GPT、WPS 或其他参考 DOCX。
 
 ### 复现三份校订样本
 

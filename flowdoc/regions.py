@@ -1,6 +1,7 @@
 """Combine layout proposals with PDF evidence. Native content wins conflicts."""
 
 import re
+from collections import Counter
 from statistics import median
 
 import cv2
@@ -258,6 +259,14 @@ def math_text(items, lines):
     return "".join(tail)
 
 
+def serializable_native(items, expr):
+    """Reject markup collisions before claiming any native source pieces."""
+    from .quality import compact, math_symbols
+
+    raw = compact("".join(s["text"].replace("\u00ad", "-") for s in items))
+    return Counter(raw) == Counter(math_symbols(expr))
+
+
 def formulas(page, layout, spans, claimed, objects, issues):
     for d in layout:
         if d["type"] != "display_formula" or d["score"] < 0.63:
@@ -303,6 +312,18 @@ def formulas(page, layout, spans, claimed, objects, issues):
         if len(labels) == 1:
             expr += "    " + labels[0]["text"].strip()
             items.extend(labels)
+        if not serializable_native(items, expr):
+            # Let the regular text planner retain the source pieces and baselines.
+            issues.append(
+                dict(
+                    page=page.number + 1,
+                    code="formula_as_text",
+                    box=box,
+                    reason="notation_conflict",
+                    ids=[s["id"] for s in items],
+                )
+            )
+            continue
         ids = [s["id"] for s in items]
         claimed.update(ids)
         objects.append(

@@ -518,7 +518,12 @@ def align_scans(ir, pdf=None, *, measured=True):
     if not ir.get("specialist_calls") or ir.get("review"):
         return
     for pg in ir["pages"]:
-        if not pg.get("scan") or pg.get("aligned") or not pg["sections"]:
+        if (
+            not pg.get("scan")
+            or pg.get("aligned")
+            or not pg["sections"]
+            or pg.get("isolated_graphics")
+        ):
             continue
         if len(pg["sections"]) > 1:
             # A shared page margin cannot be re-estimated by one section.

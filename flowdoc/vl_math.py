@@ -21,6 +21,7 @@ from .math_context import (
     sample,
 )
 from .math_scan import normalize_latex
+from .math_segments import verified_segments
 from .paddle_vl import LocalVL
 from .parse import overlap, rounded
 from .quality import math_symbols
@@ -491,6 +492,9 @@ class ScanAdvisor:
             text, record = self.read(page, b, "formula", "system", em)
             if not text:
                 continue
+            record["stage"] = (
+                "system_agreement" if system_read(text, label) else "system_parse"
+            )
             match = panel_proof(part, hit, text, other)
             if not match:
                 continue
@@ -534,7 +538,7 @@ class ScanAdvisor:
                 or s["source"] != "ocr"
                 or s.get("expr")
                 or s.get("parts")
-                or s.get("method")
+                or s.get("method") not in (None, "rec6")
                 or s.get("vertical")
             ):
                 continue
@@ -576,12 +580,14 @@ class ScanAdvisor:
             if not text:
                 continue
             parts = line_parts(text)
+            record["stage"] = "parse" if not parts else "segmentation"
             if (
                 not parts
                 or (mixed and len(parts) < 2)
                 or (not mixed and (len(parts) != 1 or not parts[0].get("expr")))
             ):
                 continue
+            record["stage"] = "numbering"
             if label and (LABEL.match(flatten(parts)) or not parts[0].get("expr")):
                 continue
             if not label and not LABEL.match(flatten(parts)):
@@ -597,11 +603,30 @@ class ScanAdvisor:
                         and flatten(proof[-1][0]) == flatten(parts)
                     ):
                         break
+            record["stage"] = "line_evidence"
             verified = line_proof(page, b, raw, parts, models, proof)
-            if not verified:
-                continue
-            parts = source_connectors(raw, parts)
-            if not parts:
+            if verified:
+                parts = source_connectors(raw, parts)
+                if not parts:
+                    record["stage"] = "connectors"
+                    continue
+                record["stage"] = "whole_line"
+            elif mixed and not label and any(other and q >= 0.85 for other, q in proof):
+                # Keep conflicting neighbours untouched. Neither OCR confidence
+                # nor a repeated decode alone can authorize a new exponent.
+                record["stage"] = "segment_evidence"
+                readings = [
+                    models.recognize_positions(sample(page, b, margin=0, pixels=pixels))
+                    for pixels in (GRID_PX, DETAIL_PX)
+                ]
+                components = ink(page, b, b.height)
+                segments = verified_segments(raw, parts, proof, readings, components, b)
+                if not segments:
+                    continue
+                parts = segments
+                verified = dict(scope="segments", rec6=readings)
+                record["stage"] = "segments"
+            else:
                 continue
             initial = [s.copy()]
             if label:
@@ -654,6 +679,7 @@ class ScanAdvisor:
                     box=note["box"],
                     code="verified_math" if note["accepted"] else "math_uncertain",
                     reason=note["reason"],
+                    stage=note.get("stage", note["kind"]),
                 )
             )
 

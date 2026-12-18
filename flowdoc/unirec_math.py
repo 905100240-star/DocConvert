@@ -52,6 +52,7 @@ def source_connectors(raw, parts):
         return
     original = []
     start = 0
+    copied_until = 0
     indices = [
         i for i, c in enumerate(raw) for _ in unicodedata.normalize("NFKC", c).strip()
     ]
@@ -74,11 +75,12 @@ def source_connectors(raw, parts):
         if end > len(indices):
             return
         a, b = indices[pos], indices[end - 1] + 1
-        while a and raw[a - 1].isspace():
+        while a > copied_until and raw[a - 1].isspace():
             a -= 1
         while b < len(raw) and raw[b].isspace():
             b += 1
         original.append(dict(text=raw[a:b]))
+        copied_until = b
         start = end
     # A changed Latin word or a code is ambiguous. Protect whole words
     # without confusing adjacent single-letter algebraic variables.
@@ -86,7 +88,11 @@ def source_connectors(raw, parts):
     words_new = re.findall(r"[a-zA-Z]{3,}", "".join(p["text"] for p in original))
     if words_raw != words_new:
         return
-    if raw.strip()[-1:] in (".", "。", ";", "；"):
+    if not original:
+        return
+    if raw.strip()[-1:] in (".", "。", ";", "；") and not original[-1][
+        "text"
+    ].rstrip().endswith(raw.strip()[-1]):
         original.append(dict(text=raw.strip()[-1]))
     return original
 
@@ -97,7 +103,21 @@ def split_line(text):
     end = 0
     for m in MATH.finditer(text):
         prose = text[end : m.start()].strip()
-        expr = normalize_latex((m[1] or m[2]).replace("~", " "), signed_powers=True)
+        inner = m[1] if m[1] is not None else m[2]
+        if not inner.strip():
+            return
+        expr = normalize_latex(inner.replace("~", " "), signed_powers=True)
+        # A lone variable enclosed by inline delimiters is often a prose
+        # reference. Preserve it as a literal, never infer an expression.
+        if not expr and re.fullmatch("[A-Za-z]", inner.strip()):
+            literal = text[end : m.start()] + inner.strip()
+            if not re.fullmatch(
+                r"(?:\(\d{1,2}\))?[,，]?[^\W\d_]+(?:[,，][^\W\d_]+)*", linear(literal)
+            ):
+                return
+            parts.append(dict(text=literal.strip()))
+            end = m.end()
+            continue
         if not expr or expr[-1] in "+-×÷·=,":
             return
         if not re.fullmatch(r"[a-zA-Z0-9+·,=()÷×^{}-]+", FRACTION.sub("1", expr)):
@@ -106,13 +126,14 @@ def split_line(text):
             expr = parts.pop()["expr"] + "," + expr
         elif prose:
             if not re.fullmatch(
-                r"(?:\(\d{1,2}\))?[,，]?[^\W\d_]*[：:]?", linear(prose)
+                r"(?:\(\d{1,2}\))?[,，]?[^\W\d_]*(?:[,，][^\W\d_]+)*[：:]?",
+                linear(prose),
             ):
                 return
             parts.append(dict(text=prose))
         parts.append(dict(text=math_symbols(expr), expr=expr))
         end = m.end()
-    if not parts:
+    if not any(p.get("expr") for p in parts):
         return
     tail = text[end:].strip()
     if tail:
@@ -197,7 +218,7 @@ def recover(page, spans, layout, recognizer, models, issues):
             or s.get("vertical")
             or s.get("parts")
             or s.get("expr")
-            or s.get("method")
+            or s.get("method") not in (None, "rec6")
         ):
             continue
         t = s["text"]
@@ -217,6 +238,7 @@ def recover(page, spans, layout, recognizer, models, issues):
             )
             parts = split_line(result) if score >= 0.85 else None
             if not parts:
+                failure = "syntax" if score >= 0.85 else "confidence"
                 break
             reads.append(dict(text=result, confidence=score, parts=parts))
         if len(reads) != 2 or reads[0]["parts"] != reads[1]["parts"]:
@@ -225,6 +247,7 @@ def recover(page, spans, layout, recognizer, models, issues):
                     page=page.number + 1,
                     code="math_uncertain",
                     reason="unirec_disagreement",
+                    stage=failure if len(reads) < 2 else "views",
                     box=s["box"],
                 )
             )
@@ -232,7 +255,9 @@ def recover(page, spans, layout, recognizer, models, issues):
         parts = reads[0]["parts"]
         rec, q = models.recognize(sample(page, b, margin=0, pixels=GRID_PX))
         proof = None
+        stage = "rec_confidence" if q < 0.84 else "independent_line"
         if q >= 0.84 and agrees_with_line(t, rec, parts):
+            stage = "fraction_geometry"
             proof = verify_fractions(page, b, parts, models)
         if proof is None:
             issues.append(
@@ -240,6 +265,7 @@ def recover(page, spans, layout, recognizer, models, issues):
                     page=page.number + 1,
                     code="math_uncertain",
                     reason="unirec_conflict",
+                    stage=stage,
                     box=s["box"],
                 )
             )

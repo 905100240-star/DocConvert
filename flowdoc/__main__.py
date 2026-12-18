@@ -11,6 +11,8 @@ import pymupdf as fitz
 from .algebra_regions import algebra_regions
 from .answers import recover_answers
 from .coverage import audit_page
+from .content_guard import account, inventory
+from .native_recovery import recover_native
 from .detector6 import detect, supplement
 from .evidence import checkpoint, observe
 from .fraction_check import check_fractions
@@ -26,12 +28,21 @@ from .plan import plan
 from .quality import fit_pages, inspect_docx
 from .rescan import signed_decimals, text_pass
 from .review import reviewed_scan
-from .scan_alignment import align_scans
+from .document_context import finalize
 from .scan_math_regions import refine_math
 from .scan_regions import margin_pass
 from .verify_math import verify_expressions
 from .worked_math import recover_worked
 from .write import compile_doc
+
+
+def json_scalar(value):
+    """Normalize inferred numeric scalars only. Never stringify invalid IR objects."""
+    import numpy as np
+
+    if isinstance(value, (np.integer, np.floating, np.bool_)):
+        return value.item()
+    raise TypeError(f"Unsupported IR object: {type(value).__name__}")
 
 
 def build(
@@ -83,13 +94,16 @@ def build(
             regions = detect(p, models)
             supplement(p, items, layout, models, issues, regions, rescue=True)
 
+        source_regions = inventory(p, layout) if models else []
         spans, images, scan = extract(
             p, ocr, issues, layout, rescue if has_det6 else None
         )
         trace = None
-        if models and any(s["source"] == "ocr" for s in spans):
+        if models:
             raw = observe(spans)
             trace = dict(extracted=raw, current=raw, changes=[])
+            recover_native(p, spans, layout, models, issues)
+            checkpoint(trace, "native", spans)
             text_pass(p, layout, spans, models, issues)
             if scan:
                 signed_decimals(p, spans, models, issues)
@@ -135,6 +149,8 @@ def build(
             trace.pop("current")
             page["evidence"] = trace
         page["layout"] = layout
+        if models:
+            account(p, page, source_regions, issues)
         if regions is not None:
             page["det6_regions"] = len(regions)
         pages.append(page)
@@ -189,7 +205,7 @@ def convert(
             unirec=unirec,
             paddle_vl=paddle_vl,
         )
-        align_scans(ir, pdf, measured=fit)
+        finalize(ir, pdf, measured=bool(fit))
         test = Path(tmp) / out.name
         compile_doc(pdf, ir, test)
         ir["quality"] = inspect_docx(test, ir)
@@ -200,7 +216,16 @@ def convert(
             ir_path.parent.mkdir(exist_ok=True, parents=True)
             with tempfile.TemporaryDirectory(dir=ir_path.parent) as stage:
                 draft = Path(stage) / ir_path.name
-                draft.write_text(json.dumps(ir, ensure_ascii=False, indent=1), "utf8")
+                draft.write_text(
+                    json.dumps(
+                        ir,
+                        ensure_ascii=False,
+                        indent=1,
+                        default=json_scalar,
+                        allow_nan=False,
+                    ),
+                    "utf8",
+                )
                 os.replace(draft, ir_path)
         os.replace(test, out)
     return ir
